@@ -102,6 +102,15 @@ impl DbStore {
             [],
         )?;
 
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS peer_alert_states (
+                public_key TEXT PRIMARY KEY,
+                is_online INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );",
+            [],
+        )?;
+
         Ok(())
     }
 
@@ -573,5 +582,58 @@ impl DbStore {
             .query_row("SELECT COUNT(*) FROM audit_logs;", [], |r| r.get(0))
             .unwrap_or(0);
         Ok((samples_count as u64, audit_count as u64))
+    }
+
+    pub fn get_peer_alert_states(&self) -> Result<std::collections::HashMap<String, bool>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT public_key, is_online FROM peer_alert_states;")?;
+        let rows = stmt.query_map([], |row| {
+            let pk: String = row.get(0)?;
+            let is_online: i32 = row.get(1)?;
+            Ok((pk, is_online != 0))
+        })?;
+
+        let mut states = std::collections::HashMap::new();
+        for row in rows {
+            let (pk, is_online) = row?;
+            states.insert(pk, is_online);
+        }
+        Ok(states)
+    }
+
+    pub fn set_peer_alert_state(&self, public_key: &str, is_online: bool) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        conn.execute(
+            "INSERT OR REPLACE INTO peer_alert_states (public_key, is_online, updated_at)
+             VALUES (?1, ?2, ?3);",
+            params![public_key, is_online as i32, now],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DbStore;
+
+    #[test]
+    fn peer_alert_states_round_trip() {
+        let store = DbStore::in_memory().expect("in-memory DB should initialize");
+        assert!(store.get_peer_alert_states().unwrap().is_empty());
+
+        store.set_peer_alert_state("pk_alpha", false).unwrap();
+        store.set_peer_alert_state("pk_beta", true).unwrap();
+
+        let states = store.get_peer_alert_states().unwrap();
+        assert_eq!(states.get("pk_alpha"), Some(&false));
+        assert_eq!(states.get("pk_beta"), Some(&true));
+
+        store.set_peer_alert_state("pk_alpha", true).unwrap();
+        let updated = store.get_peer_alert_states().unwrap();
+        assert_eq!(updated.get("pk_alpha"), Some(&true));
     }
 }

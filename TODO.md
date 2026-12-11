@@ -67,6 +67,11 @@ This document tracks upcoming features, architectural improvements, and planned 
 
 ## 📊 4. Telemetry, Analytics & Monitoring
 
+- [x] **Resilient Tunnel Online/Offline Alerting**:
+  - [x] SQLite `peer_alert_states` persistence so `🟢 Tunnel Online` recovery alerts survive container/host restarts.
+  - [x] Checked `wg show all dump` polling with SSH poll-failure isolation (preserves cache and skips transition checks on errors).
+  - [x] 5-poll offline confirmation debounce (~10s), 60s startup offline grace window, and disabled-peer exclusion.
+  - [x] 3-attempt retrying `curl` webhook delivery with HTTP 2xx verification, timeouts, and `PEER_ONLINE`/`PEER_OFFLINE` audit logging.
 - [ ] **Prometheus Metrics Endpoint**:
   - Expose `/api/metrics` (or `/metrics`) for Prometheus scraping and Grafana dashboards.
   - Metrics: Total Rx/Tx bytes, active peer count, handshake timestamps, ping RTTs.
@@ -171,6 +176,7 @@ This document tracks upcoming features, architectural improvements, and planned 
   - [x] Multi-architecture Docker builds (`linux/amd64`, `linux/arm64` for Raspberry Pi) published automatically to GHCR (`ghcr.io/ahmaddxb/wireguard-ui`).
   - [x] Automated Musl static binary compilation (`x86_64` & `aarch64`) with automated GitHub Releases publishing on tag.
 - [ ] **Unit & Integration Tests**:
+  - [x] Alert state SQLite round-trip (`store::tests::peer_alert_states_round_trip`) and transition state machine tests (`wg_engine::tests` debounce, startup grace, and restart recovery).
   - IP allocation collision tests.
   - Zero-downtime `wg syncconf` configuration parser tests.
   - SQLite schema migration regression tests.

@@ -971,54 +971,52 @@ pub fn fetch_live_wireguard_stats() -> HashMap<String, LivePeerStat> {
 }
 
 /// Query live WireGuard transfer stats, calculate real-time speeds (B/s), and update memory cache.
+/// On poll failure, preserves the previous cache rather than returning false offline stats.
 pub fn refresh_live_wireguard_stats() -> HashMap<String, LivePeerStat> {
+    match refresh_live_wireguard_stats_checked() {
+        Ok(stats) => stats,
+        Err(err) => {
+            tracing::warn!("Live WireGuard stats refresh failed: {}", err);
+            if let Ok(guard) = LIVE_STATS_CACHE.lock() {
+                if let Some(ref cached) = *guard {
+                    return cached.clone();
+                }
+            }
+            HashMap::new()
+        }
+    }
+}
+
+/// Checked query of live WireGuard transfer stats via SSH (when enabled) or local `wg`.
+/// Never falls back to local `wg` when `ENABLE_SSH_SYNC=true` to preserve strict host isolation.
+pub fn refresh_live_wireguard_stats_checked() -> Result<HashMap<String, LivePeerStat>, String> {
     let mut results = HashMap::new();
 
-    // Query wg show all dump via SSH if SSH sync is enabled, else query local wg
-    let dump_output = if is_ssh_sync_enabled() {
+    let output = if is_ssh_sync_enabled() {
         let ssh_target = get_ssh_target();
         std::process::Command::new("ssh")
             .args(ssh_cmd_args(&ssh_target, "wg show all dump"))
             .output()
-            .ok()
-            .and_then(|out| {
-                if out.status.success() && !out.stdout.is_empty() {
-                    Some(String::from_utf8_lossy(&out.stdout).to_string())
-                } else {
-                    None
-                }
-            })
-            .or_else(|| {
-                std::process::Command::new("wg")
-                    .args(["show", "all", "dump"])
-                    .output()
-                    .ok()
-                    .and_then(|out| {
-                        if out.status.success() && !out.stdout.is_empty() {
-                            Some(String::from_utf8_lossy(&out.stdout).to_string())
-                        } else {
-                            None
-                        }
-                    })
-            })
+            .map_err(|e| format!("SSH wg show all dump spawn error: {}", e))?
     } else {
         std::process::Command::new("wg")
             .args(["show", "all", "dump"])
             .output()
-            .ok()
-            .and_then(|out| {
-                if out.status.success() && !out.stdout.is_empty() {
-                    Some(String::from_utf8_lossy(&out.stdout).to_string())
-                } else {
-                    None
-                }
-            })
+            .map_err(|e| format!("Local wg show all dump spawn error: {}", e))?
     };
 
-    let conf_str = match dump_output {
-        Some(s) => s,
-        None => return results,
-    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "wg show all dump failed (status: {}): {}",
+            output.status, stderr
+        ));
+    }
+
+    let conf_str = String::from_utf8_lossy(&output.stdout).to_string();
+    if conf_str.trim().is_empty() {
+        return Err("wg show all dump returned empty output".to_string());
+    }
 
     let now_instant = std::time::Instant::now();
     let mut prev_map_guard = PREV_STATS.lock().unwrap();
@@ -1087,14 +1085,16 @@ pub fn refresh_live_wireguard_stats() -> HashMap<String, LivePeerStat> {
         *guard = Some(results.clone());
     }
 
-    results
+    Ok(results)
 }
 
 /// Start high-performance asynchronous background telemetry loop (2s poll, 60s bandwidth sample)
 pub fn start_background_telemetry_loop(store: crate::store::DbStore) {
+    PROCESS_START.get_or_init(std::time::Instant::now);
+
     tokio::spawn(async move {
         // Initial warmup
-        let _ = tokio::task::spawn_blocking(refresh_live_wireguard_stats).await;
+        let _ = tokio::task::spawn_blocking(refresh_live_wireguard_stats_checked).await;
 
         let mut poll_interval = tokio::time::interval(std::time::Duration::from_secs(2));
         let mut sample_counter: u32 = 0;
@@ -1103,89 +1103,237 @@ pub fn start_background_telemetry_loop(store: crate::store::DbStore) {
             poll_interval.tick().await;
 
             // 1. Refresh live telemetry in background thread without blocking async I/O
-            let live_stats = tokio::task::spawn_blocking(refresh_live_wireguard_stats)
+            let poll_res = tokio::task::spawn_blocking(refresh_live_wireguard_stats_checked)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|e| Err(format!("Telemetry task join error: {}", e)));
 
-            // 2. Continuous online/offline transition checking and webhook alerts
-            if let Ok(interfaces) = store.get_interfaces() {
-                for iface in interfaces {
-                    if let Ok(mut peers) = store.get_peers_by_interface(&iface.id) {
-                        for peer in peers.iter_mut() {
-                            if let Some(stat) = live_stats.get(&peer.public_key) {
-                                peer.bytes_rcvd = stat.bytes_rcvd;
-                                peer.bytes_sent = stat.bytes_sent;
-                                peer.rx_speed_bps = stat.rx_speed_bps;
-                                peer.tx_speed_bps = stat.tx_speed_bps;
-                                peer.last_handshake = stat.last_handshake;
-                                peer.ping_latency_ms = stat.ping_latency_ms;
-                                if stat.endpoint.is_some() {
-                                    peer.endpoint = stat.endpoint.clone();
+            match poll_res {
+                Ok(live_stats) => {
+                    // 2. Continuous online/offline transition checking and webhook alerts
+                    if let Ok(interfaces) = store.get_interfaces() {
+                        for iface in interfaces {
+                            if let Ok(mut peers) = store.get_peers_by_interface(&iface.id) {
+                                for peer in peers.iter_mut() {
+                                    if let Some(stat) = live_stats.get(&peer.public_key) {
+                                        peer.bytes_rcvd = stat.bytes_rcvd;
+                                        peer.bytes_sent = stat.bytes_sent;
+                                        peer.rx_speed_bps = stat.rx_speed_bps;
+                                        peer.tx_speed_bps = stat.tx_speed_bps;
+                                        peer.last_handshake = stat.last_handshake;
+                                        peer.ping_latency_ms = stat.ping_latency_ms;
+                                        if stat.endpoint.is_some() {
+                                            peer.endpoint = stat.endpoint.clone();
+                                        }
+                                    }
                                 }
+                                check_peer_transitions_and_notify(
+                                    &store,
+                                    &peers,
+                                    iface.webhook_url.as_deref(),
+                                    iface.webhook_token.as_deref(),
+                                );
                             }
                         }
-                        check_peer_transitions_and_notify(&peers, iface.webhook_url.as_deref(), iface.webhook_token.as_deref());
                     }
-                }
-            }
 
-            // 3. Every 60 seconds (30 ticks), record aggregate bandwidth sample into SQLite database
-            sample_counter += 1;
-            if sample_counter >= 30 {
-                sample_counter = 0;
-                if let Ok(peers) = store.get_peers() {
-                    let mut total_rx_bps = 0;
-                    let mut total_tx_bps = 0;
-                    let mut total_rx = 0;
-                    let mut total_tx = 0;
+                    // 3. Every 60 seconds (30 ticks), record aggregate bandwidth sample into SQLite database
+                    sample_counter += 1;
+                    if sample_counter >= 30 {
+                        sample_counter = 0;
+                        if let Ok(peers) = store.get_peers() {
+                            let mut total_rx_bps = 0;
+                            let mut total_tx_bps = 0;
+                            let mut total_rx = 0;
+                            let mut total_tx = 0;
 
-                    for peer in peers {
-                        if let Some(stat) = live_stats.get(&peer.public_key) {
-                            total_rx += stat.bytes_rcvd;
-                            total_tx += stat.bytes_sent;
-                            total_rx_bps += stat.rx_speed_bps;
-                            total_tx_bps += stat.tx_speed_bps;
+                            for peer in peers {
+                                if let Some(stat) = live_stats.get(&peer.public_key) {
+                                    total_rx += stat.bytes_rcvd;
+                                    total_tx += stat.bytes_sent;
+                                    total_rx_bps += stat.rx_speed_bps;
+                                    total_tx_bps += stat.tx_speed_bps;
+                                }
+                            }
+                            let _ = store.save_bandwidth_sample(total_rx_bps, total_tx_bps, total_rx, total_tx);
                         }
                     }
-                    let _ = store.save_bandwidth_sample(total_rx_bps, total_tx_bps, total_rx, total_tx);
+                }
+                Err(err) => {
+                    tracing::warn!("Skipping transition check due to WireGuard poll failure: {}", err);
                 }
             }
         }
     });
 }
 
-static PEER_ONLINE_STATES: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+const HANDSHAKE_ONLINE_TTL_SECS: i64 = 180;
+const OFFLINE_CONFIRM_POLLS: u32 = 5;
+const STARTUP_OFFLINE_GRACE_SECS: u64 = 60;
 
-pub fn check_peer_transitions_and_notify(peers: &[crate::models::WgPeer], webhook_url: Option<&str>, webhook_token: Option<&str>) {
+static PEER_ONLINE_STATES: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+static OFFLINE_STREAKS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+static PROCESS_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+#[derive(Debug, PartialEq, Eq)]
+enum PeerAlertEvent {
+    None,
+    Initialized(bool),
+    WentOffline,
+    CameOnline,
+}
+
+fn evaluate_peer_transition(
+    prev_state: Option<bool>,
+    offline_streak: &mut u32,
+    is_online: bool,
+    allow_offline_alerts: bool,
+) -> PeerAlertEvent {
+    match (prev_state, is_online) {
+        (None, online) => {
+            *offline_streak = 0;
+            PeerAlertEvent::Initialized(online)
+        }
+        (Some(true), true) => {
+            *offline_streak = 0;
+            PeerAlertEvent::None
+        }
+        (Some(true), false) => {
+            if !allow_offline_alerts {
+                *offline_streak = 0;
+                PeerAlertEvent::None
+            } else {
+                *offline_streak += 1;
+                if *offline_streak >= OFFLINE_CONFIRM_POLLS {
+                    *offline_streak = 0;
+                    PeerAlertEvent::WentOffline
+                } else {
+                    PeerAlertEvent::None
+                }
+            }
+        }
+        (Some(false), true) => {
+            *offline_streak = 0;
+            PeerAlertEvent::CameOnline
+        }
+        (Some(false), false) => {
+            *offline_streak = 0;
+            PeerAlertEvent::None
+        }
+    }
+}
+
+pub fn check_peer_transitions_and_notify(
+    store: &crate::store::DbStore,
+    peers: &[crate::models::WgPeer],
+    webhook_url: Option<&str>,
+    webhook_token: Option<&str>,
+) {
     let url_opt = webhook_url.map(|s| s.to_string()).or_else(|| std::env::var("WEBHOOK_URL").ok());
     let url = match url_opt {
         Some(u) if !u.trim().is_empty() => u.trim().to_string(),
         _ => return,
     };
 
+    let allow_offline_alerts = PROCESS_START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+        >= STARTUP_OFFLINE_GRACE_SECS;
+
     let now_sec = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
 
-    let mut states_guard = PEER_ONLINE_STATES.lock().unwrap();
-    let states = states_guard.get_or_insert_with(HashMap::new);
+    // Load persisted states from SQLite before acquiring in-memory mutexes to avoid lock nesting.
+    let needs_db_init = {
+        let states_guard = PEER_ONLINE_STATES.lock().unwrap();
+        states_guard.is_none()
+    };
+    let initial_persisted = if needs_db_init {
+        Some(store.get_peer_alert_states().unwrap_or_default())
+    } else {
+        None
+    };
 
-    for peer in peers {
-        let is_online = peer.last_handshake.map_or(false, |ts| (now_sec - ts) < 180);
+    let mut db_updates: Vec<(String, bool)> = Vec::new();
+    let mut audit_entries: Vec<(&'static str, String, String)> = Vec::new();
+    let mut webhook_alerts: Vec<(String, String)> = Vec::new();
 
-        if let Some(&prev_state) = states.get(&peer.public_key) {
-            if prev_state && !is_online {
-                let msg = format!("🔴 WireGuard Alert: Peer '{}' ({}) is OFFLINE! Handshake expired.", peer.name, peer.allowed_ips);
-                send_webhook_alert(&url, webhook_token, &format!("🔴 Tunnel Offline: {}", peer.name), &msg);
-            } else if !prev_state && is_online {
-                let lat_str = peer.ping_latency_ms.map_or_else(|| "".to_string(), |ms| format!(" Latency: {}ms.", ms));
-                let msg = format!("🟢 WireGuard Alert: Peer '{}' ({}) is ONLINE!{}", peer.name, peer.allowed_ips, lat_str);
-                send_webhook_alert(&url, webhook_token, &format!("🟢 Tunnel Online: {}", peer.name), &msg);
+    {
+        let mut states_guard = PEER_ONLINE_STATES.lock().unwrap();
+        let states = states_guard.get_or_insert_with(|| initial_persisted.unwrap_or_default());
+        let mut streaks_guard = OFFLINE_STREAKS.lock().unwrap();
+        let streaks = streaks_guard.get_or_insert_with(HashMap::new);
+
+        for peer in peers {
+            if !peer.enabled {
+                streaks.remove(&peer.public_key);
+                continue;
+            }
+
+            let is_online = peer
+                .last_handshake
+                .map_or(false, |ts| (now_sec - ts) < HANDSHAKE_ONLINE_TTL_SECS);
+            let prev_state = states.get(&peer.public_key).copied();
+            let streak = streaks.entry(peer.public_key.clone()).or_insert(0);
+
+            match evaluate_peer_transition(prev_state, streak, is_online, allow_offline_alerts) {
+                PeerAlertEvent::Initialized(val) => {
+                    states.insert(peer.public_key.clone(), val);
+                    db_updates.push((peer.public_key.clone(), val));
+                }
+                PeerAlertEvent::WentOffline => {
+                    states.insert(peer.public_key.clone(), false);
+                    db_updates.push((peer.public_key.clone(), false));
+                    let title = format!("🔴 Tunnel Offline: {}", peer.name);
+                    let msg = format!(
+                        "🔴 WireGuard Alert: Peer '{}' ({}) is OFFLINE! Handshake expired.",
+                        peer.name, peer.allowed_ips
+                    );
+                    audit_entries.push((
+                        "PEER_OFFLINE",
+                        peer.name.clone(),
+                        format!("{} ({}) went offline", peer.name, peer.allowed_ips),
+                    ));
+                    webhook_alerts.push((title, msg));
+                }
+                PeerAlertEvent::CameOnline => {
+                    states.insert(peer.public_key.clone(), true);
+                    db_updates.push((peer.public_key.clone(), true));
+                    let lat_str = peer
+                        .ping_latency_ms
+                        .map_or_else(|| "".to_string(), |ms| format!(" Latency: {}ms.", ms));
+                    let title = format!("🟢 Tunnel Online: {}", peer.name);
+                    let msg = format!(
+                        "🟢 WireGuard Alert: Peer '{}' ({}) is ONLINE!{}",
+                        peer.name, peer.allowed_ips, lat_str
+                    );
+                    audit_entries.push((
+                        "PEER_ONLINE",
+                        peer.name.clone(),
+                        format!("{} ({}) came online.{}", peer.name, peer.allowed_ips, lat_str),
+                    ));
+                    webhook_alerts.push((title, msg));
+                }
+                PeerAlertEvent::None => {}
             }
         }
+    }
 
-        states.insert(peer.public_key.clone(), is_online);
+    for (pubkey, state) in db_updates {
+        if let Err(e) = store.set_peer_alert_state(&pubkey, state) {
+            tracing::warn!("Failed to persist alert state for {}: {}", pubkey, e);
+        }
+    }
+
+    for (action, target, details) in audit_entries {
+        tracing::info!("{}: {}", action, details);
+        let _ = store.add_audit_log(action, &target, &details);
+    }
+
+    for (title, msg) in webhook_alerts {
+        send_webhook_alert(&url, webhook_token, &title, &msg);
     }
 }
 
@@ -1196,47 +1344,100 @@ pub fn send_webhook_alert(url: &str, token: Option<&str>, title: &str, message: 
     let msg_clone = message.to_string();
 
     std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new("curl");
-        cmd.args(["-s", "-X", "POST"]);
+        let retry_delays_secs = [5u64, 15u64];
 
-        if let Some(ref tk) = token_clone {
-            let tk_trimmed = tk.trim();
-            if !tk_trimmed.is_empty() {
-                let auth_hdr = if tk_trimmed.starts_with("Bearer ") || tk_trimmed.starts_with("Basic ") {
-                    tk_trimmed.to_string()
-                } else if tk_trimmed.contains('=') || tk_trimmed.len() >= 16 {
-                    format!("Basic {}", tk_trimmed)
-                } else {
-                    format!("Bearer {}", tk_trimmed)
-                };
-                cmd.args(["-H", &format!("Authorization: {}", auth_hdr)]);
+        for attempt in 1..=3 {
+            let mut cmd = std::process::Command::new("curl");
+            cmd.args([
+                "-sS",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "15",
+                "-w",
+                "\n%{http_code}",
+                "-X",
+                "POST",
+            ]);
+
+            if let Some(ref tk) = token_clone {
+                let tk_trimmed = tk.trim();
+                if !tk_trimmed.is_empty() {
+                    let auth_hdr = if tk_trimmed.starts_with("Bearer ") || tk_trimmed.starts_with("Basic ") {
+                        tk_trimmed.to_string()
+                    } else if tk_trimmed.contains('=') || tk_trimmed.len() >= 16 {
+                        format!("Basic {}", tk_trimmed)
+                    } else {
+                        format!("Bearer {}", tk_trimmed)
+                    };
+                    cmd.args(["-H", &format!("Authorization: {}", auth_hdr)]);
+                }
+            }
+
+            if url_clone.contains("ntfy") || url_clone.contains("/WireguardUI") {
+                cmd.args([
+                    "-H", &format!("Title: {}", title_clone),
+                    "-H", "Tags: wireguard,network",
+                    "-d", &msg_clone,
+                    &url_clone,
+                ]);
+            } else {
+                let payload = serde_json::json!({
+                    "topic": "wireguard",
+                    "title": title_clone,
+                    "message": msg_clone,
+                    "content": msg_clone,
+                    "text": msg_clone,
+                    "tags": ["wireguard", "network"]
+                });
+                cmd.args([
+                    "-H", "Content-Type: application/json",
+                    "-d", &payload.to_string(),
+                    &url_clone,
+                ]);
+            }
+
+            match cmd.output() {
+                Ok(out) => {
+                    let stdout_str = String::from_utf8_lossy(&out.stdout);
+                    let stderr_str = String::from_utf8_lossy(&out.stderr);
+                    let http_code: u16 = stdout_str
+                        .trim_end()
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .parse()
+                        .unwrap_or(0);
+
+                    if out.status.success() && (200..300).contains(&http_code) {
+                        tracing::info!("Webhook alert delivered (HTTP {}): {}", http_code, title_clone);
+                        break;
+                    }
+
+                    tracing::warn!(
+                        "Webhook alert attempt {}/3 failed for '{}' (exit={:?}, http={}, stderr='{}')",
+                        attempt,
+                        title_clone,
+                        out.status.code(),
+                        http_code,
+                        stderr_str.trim()
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Webhook alert attempt {}/3 failed to spawn curl for '{}': {}",
+                        attempt,
+                        title_clone,
+                        e
+                    );
+                }
+            }
+
+            if attempt < 3 {
+                std::thread::sleep(std::time::Duration::from_secs(retry_delays_secs[attempt - 1]));
             }
         }
-
-        if url_clone.contains("ntfy") || url_clone.contains("/WireguardUI") {
-            cmd.args([
-                "-H", &format!("Title: {}", title_clone),
-                "-H", "Tags: wireguard,network",
-                "-d", &msg_clone,
-                &url_clone
-            ]);
-        } else {
-            let payload = serde_json::json!({
-                "topic": "wireguard",
-                "title": title_clone,
-                "message": msg_clone,
-                "content": msg_clone,
-                "text": msg_clone,
-                "tags": ["wireguard", "network"]
-            });
-            cmd.args([
-                "-H", "Content-Type: application/json",
-                "-d", &payload.to_string(),
-                &url_clone
-            ]);
-        }
-
-        let _ = cmd.output();
     });
 }
 
@@ -1524,5 +1725,81 @@ pub async fn run_iperf3_client(
                 diagnostics: Some(diags),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{evaluate_peer_transition, PeerAlertEvent, OFFLINE_CONFIRM_POLLS};
+
+    #[test]
+    fn initializes_without_alerting() {
+        let mut streak = 3;
+        assert_eq!(
+            evaluate_peer_transition(None, &mut streak, true, true),
+            PeerAlertEvent::Initialized(true)
+        );
+        assert_eq!(streak, 0);
+
+        streak = 2;
+        assert_eq!(
+            evaluate_peer_transition(None, &mut streak, false, false),
+            PeerAlertEvent::Initialized(false)
+        );
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn offline_requires_confirm_polls_and_resets_on_flap() {
+        let mut streak = 0;
+        for _ in 0..(OFFLINE_CONFIRM_POLLS - 1) {
+            assert_eq!(
+                evaluate_peer_transition(Some(true), &mut streak, false, true),
+                PeerAlertEvent::None
+            );
+        }
+        assert_eq!(streak, OFFLINE_CONFIRM_POLLS - 1);
+
+        // Brief flap back online resets the offline streak with no alert.
+        assert_eq!(
+            evaluate_peer_transition(Some(true), &mut streak, true, true),
+            PeerAlertEvent::None
+        );
+        assert_eq!(streak, 0);
+
+        // Full OFFLINE_CONFIRM_POLLS consecutive offline polls fires WentOffline.
+        for _ in 0..(OFFLINE_CONFIRM_POLLS - 1) {
+            assert_eq!(
+                evaluate_peer_transition(Some(true), &mut streak, false, true),
+                PeerAlertEvent::None
+            );
+        }
+        assert_eq!(
+            evaluate_peer_transition(Some(true), &mut streak, false, true),
+            PeerAlertEvent::WentOffline
+        );
+        assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn startup_grace_suppresses_offline_alerts_without_accumulating_streak() {
+        let mut streak = 0;
+        for _ in 0..10 {
+            assert_eq!(
+                evaluate_peer_transition(Some(true), &mut streak, false, false),
+                PeerAlertEvent::None
+            );
+            assert_eq!(streak, 0);
+        }
+    }
+
+    #[test]
+    fn persisted_offline_fires_came_online_immediately_even_during_startup_grace() {
+        let mut streak = 2;
+        assert_eq!(
+            evaluate_peer_transition(Some(false), &mut streak, true, false),
+            PeerAlertEvent::CameOnline
+        );
+        assert_eq!(streak, 0);
     }
 }

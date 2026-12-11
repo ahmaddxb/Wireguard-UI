@@ -22,7 +22,7 @@ Designed for modern home labs, Proxmox VE hypervisors, cloud VPS instances, and 
 - **🔍 Gateway Endpoint & Public Key Manager**: Configure the Hub Gateway Public Key and Public Endpoint directly from the UI with 1-click IP Auto-Detection.
 - **📊 Interactive 24-Hour Bandwidth Graphs**: SQLite-backed periodic 60s sampling rendering smooth SVG gradient curves for Inbound (Rx - Emerald Green) and Outbound (Tx - Vibrant Purple) throughput. Features auto-scaled Y-axis reference grid lines, real-time Peak Rx/Tx telemetry badges, and an interactive crosshair tooltip with edge-aware coordinate clamping displaying exact speeds and elapsed timestamps.
 - **🟢 Live Ping Latency & Telemetry**: Multi-interface telemetry via `wg show all dump` with intelligent RTT caching (`🟢 4 ms`, `🟡 45 ms`, `🔴 Timeout`) measured directly over active tunnels.
-- **🔔 Webhook & Ntfy Offline Alerts**: Instant 24/7 background push notifications via Ntfy, Telegram, Discord, or custom HTTP webhooks with Bearer token authentication when tunnels go offline or reconnect.
+- **🔔 Resilient Webhook & Ntfy Status Alerts**: Instant 24/7 background push notifications via Ntfy, Telegram, Discord, or custom HTTP webhooks with Bearer/Basic token authentication when tunnels go offline or come back online—featuring SQLite-persisted alert state across restarts, offline confirmation debouncing, a post-boot grace window, SSH poll-failure isolation, and automatic delivery retries.
 - **📋 One-Click Copy & Batch Client Export**: Copy raw client `.conf` files directly to clipboard (with HTTP cross-browser fallback) or export all client configurations in one batch.
 - **📱 Native Curve25519 Cryptography & QR Codes**: Native `wireguard-tools` keypair generation (`wg genkey`, `wg pubkey`), optional Pre-Shared Keys (`wg genpsk`), and instant QR code profiles for mobile devices.
 - **🗺️ Visual Network Topology Map**: Interactive SVG graph rendering hub-and-spoke topologies across all connected gateways and client devices.
@@ -247,7 +247,7 @@ WireGuard WebUI utilizes an **Asynchronous In-Memory Telemetry Cache** paired wi
    When communicating with the Proxmox host (`192.168.1.101`), OpenSSH maintains a persistent background UNIX control socket (`/tmp/ssh_mux_*`) with `ControlPersist=10m`. Subsequent kernel queries skip the TCP 3-way handshake and SSH cryptographic key exchange, dropping SSH round-trip latency from **~250ms down to ~10ms**.
 
 3. **Autonomous 24/7 Webhook Worker**:
-   Tunnel status transitions (Online 🟢 / Offline 🔴) are evaluated against kernel handshakes in real time. Alerts are dispatched with automatic exponential backoff to prevent webhook spam.
+   Tunnel status transitions (Online 🟢 / Offline 🔴) are evaluated against checked `wg show all dump` kernel handshakes in real time with strict SSH isolation when `ENABLE_SSH_SYNC=true` (transient SSH or poll failures preserve the RAM cache and skip transition checks rather than triggering false offline storms). Peer alert states are persisted in SQLite (`peer_alert_states`) so `🟢 Tunnel Online` recovery notifications still fire immediately after container or host restarts. Offline transitions require `5` consecutive offline polls (~10s debounce after the 180s handshake TTL) and respect a `60s` post-boot offline grace period while excluding disabled peers, whereas `🟢 Tunnel Online` recovery alerts fire immediately. Webhooks use `curl` with timeouts (`10s` connect / `15s` max), HTTP 2xx verification, structured logging, and up to 3 delivery attempts (5s and 15s backoff), recording `PEER_ONLINE` and `PEER_OFFLINE` events to the audit log.
 
 4. **Strict Remote vs. Local Kernel Isolation**:
    When `ENABLE_SSH_SYNC=true`, the container purely acts as an orchestration control plane and completely bypasses local `wg-quick` and `wg syncconf` calls. All WireGuard kernel operations execute exclusively on the remote target (`192.168.1.101`), preventing rogue/duplicate WireGuard interfaces (`wg0`, `wg1`) and listening ports (`51821`, `51850`) from spawning inside the container or LXC host network namespace.
@@ -256,10 +256,10 @@ WireGuard WebUI utilizes an **Asynchronous In-Memory Telemetry Cache** paired wi
 
 ## 🔔 Setting Up Notifications (Ntfy / Telegram / Discord)
 
-1. Open **Settings** in the WebUI.
+1. Open **Settings → Notifications & Alerts** in the WebUI (per selected WireGuard interface, or set `WEBHOOK_URL` / `WEBHOOK_TOKEN` environment variables as a global fallback).
 2. Enter your **Alert Webhook URL** (e.g. `https://ntfy.sh/my_wireguard_alerts`).
-3. Enter your **Auth Token** if required by your Ntfy server.
-4. Click **Save Interface Settings**.
+3. Enter your **Alert Webhook Auth Token / Ntfy Token / Traefik Key** if required by your server.
+4. Click **Save Notification Settings**.
 5. Click **`🔔 Send Test Notification`** to test your setup!
 
 ---
