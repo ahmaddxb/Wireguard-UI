@@ -58,6 +58,7 @@
                     <span class="status-dot green-pulse"></span>
                     <span id="status-text">Daemon Active</span>
                 </div>
+                <button type="button" id="btn-logout" class="btn btn-secondary btn-sm" onclick="logoutUser()" style="display: none; width: 100%; margin-top: 0.6rem; justify-content: center;">🔒 Sign Out</button>
             </div>
         </aside>
 
@@ -69,15 +70,25 @@
                     <div style="display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;">
                         <h1 id="page-title" style="margin: 0;">Overview Dashboard</h1>
                         <!-- Interface Switcher Tabs -->
-                        <div id="interface-switcher" class="interface-switcher-bar">
+                        <div id="interface-switcher" class="interface-switcher-bar" style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
                             <div id="interface-tabs" class="interface-tabs">
                                 <!-- Dynamic interface buttons: [ 🛡️ wg0 ] [ 🌐 wg1 ] -->
                             </div>
+                            <button type="button" id="hub-wan-badge" class="btn btn-secondary btn-sm" onclick="refreshHubPublicIp(true)" title="Hub Public WAN IP (click to refresh)" style="padding: 0.35rem 0.75rem; font-size: 0.82rem; border-radius: 999px; opacity: 0.92;">🌐 WAN: ...</button>
                         </div>
                     </div>
                     <p id="page-subtitle" class="subtitle" style="margin-top: 0.25rem;">System state, active connections & bandwidth telemetry</p>
                 </div>
             </header>
+
+            <!-- Config Drift Warning Banner -->
+            <div id="drift-banner" class="drift-banner" style="display: none;">
+                <div style="display: flex; align-items: center; gap: 0.65rem; flex-wrap: wrap;">
+                    <span>⚠️</span>
+                    <span id="drift-banner-text">Kernel configuration drift detected between database and live WireGuard interfaces.</span>
+                </div>
+                <button type="button" class="btn btn-primary btn-sm" onclick="syncAllDriftedInterfaces(this)">⚡ Sync Kernel Now</button>
+            </div>
 
             <!-- TAB 1: OVERVIEW -->
             <div id="tab-overview" class="tab-content active">
@@ -361,6 +372,9 @@
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
                                     <span>Force Sync</span>
                                 </button>
+                                <button type="button" id="btn-restart-service" class="btn btn-secondary" onclick="restartInterfaceService()" title="Run systemctl restart wg-quick@<iface> on host">
+                                    <span>🔄 Restart Service</span>
+                                </button>
                                 <button type="button" class="btn btn-secondary" onclick="exportServerConfig()">
                                     <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
                                     <span>Export</span>
@@ -427,7 +441,10 @@
                             </div>
                             <div class="form-group">
                                 <label>MTU (Maximum Transmission Unit)</label>
-                                <input type="number" id="setting-mtu" class="form-input" placeholder="1420" value="1420">
+                                <div style="display: flex; gap: 0.5rem; align-items: center;">
+                                    <input type="number" id="setting-mtu" class="form-input" placeholder="1420" value="1420" style="flex: 1;">
+                                    <button type="button" class="btn btn-secondary" onclick="openMtuOptimizerFromSettings()" style="white-space: nowrap; padding: 0.5rem 0.9rem;" title="Run PMTU + iperf3 sweep against a site-to-site peer">🎯 Find Best MTU</button>
+                                </div>
                                 <div style="color: var(--text-muted); font-size: 0.8em; margin-top: 0.3rem;">Default: 1420. Set lower (e.g. 1360 or 1280) if passing over PPPoE/cellular networks.</div>
                             </div>
                             <div class="form-group" style="flex-direction: row; align-items: center; gap: 0.75rem; margin-top: 0.5rem; background: rgba(255, 255, 255, 0.02); padding: 0.75rem; border-radius: 8px; border: 1px solid var(--border-color);">
@@ -453,6 +470,17 @@
                                     <button type="button" class="btn btn-secondary" onclick="detectGatewayEndpoint()" style="white-space: nowrap; padding: 0.5rem 1rem;">🔍 Auto-Detect</button>
                                 </div>
                                 <div style="color: var(--text-muted); font-size: 0.8em; margin-top: 0.3rem;">Port is appended automatically from Listen Port. Leave blank to use SSH_HOST env var.</div>
+                            </div>
+
+                            <!-- Inbound UDP Port Reachability / ISP Block Test -->
+                            <div class="form-group" style="margin-top: 0.75rem; background: rgba(255, 255, 255, 0.02); padding: 0.85rem; border-radius: 8px; border: 1px solid var(--border-color);">
+                                <label style="margin-bottom: 0.35rem; font-weight: 600;">Inbound UDP Port Test <span style="color: var(--text-muted); font-size: 0.82em; font-weight: 400;">(Detect ISP blocking or missing router port-forward)</span></label>
+                                <div style="display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;">
+                                    <input type="text" id="setting-probe-ssh-host" class="form-input" placeholder="Optional Remote Probe SSH Host (e.g. root@100.113.73.97)" spellcheck="false" autocomplete="off" style="flex: 1; min-width: 220px;">
+                                    <button type="button" id="btn-test-inbound-port" class="btn btn-secondary" onclick="runInboundPortTest()" style="white-space: nowrap; padding: 0.5rem 1rem;">⚡ Test Port</button>
+                                </div>
+                                <div style="color: var(--text-muted); font-size: 0.78em; margin-top: 0.35rem;">Tests the Listen Port &amp; Gateway Endpoint above (even before saving). Leave Probe SSH Host blank to get a 1-line manual command.</div>
+                                <div id="port-test-result" style="display: none; margin-top: 0.65rem;"></div>
                             </div>
                             <div class="form-group">
                                 <label>Hub LAN / Routed Subnets <span style="color: var(--text-muted); font-size: 0.82em;">(Local subnets behind the Hub accessible by remote sites)</span></label>
@@ -575,7 +603,11 @@
                             </div>
                             <div class="form-group">
                                 <label>Alert Webhook Auth Token / Ntfy Token / Traefik Key (Optional)</label>
-                                <input type="password" id="setting-webhook-token" class="form-input" placeholder="e.g. Basic YWRtaW46... or Bearer token">
+                                <input type="password" id="setting-webhook-token" class="form-input" placeholder="e.g. Basic YWRtaW46... or Bearer token" autocomplete="new-password">
+                                <label style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.5rem; font-size: 0.82rem; color: var(--text-muted); cursor: pointer;">
+                                    <input type="checkbox" id="setting-webhook-clear-token" style="width: 15px; height: 15px; cursor: pointer;">
+                                    <span>Clear saved auth token on save</span>
+                                </label>
                             </div>
                             <div style="background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 8px; padding: 1rem; margin-bottom: 1.5rem; font-size: 0.85rem; color: var(--text-secondary);">
                                 <strong style="color: var(--text-primary);">💡 Quick Setup Guide:</strong>
@@ -585,8 +617,9 @@
                                     <li><strong>Discord / Slack:</strong> Set URL to your Discord/Slack Webhook endpoint.</li>
                                 </ul>
                             </div>
-                            <div style="display: flex; gap: 1rem; align-items: center; margin-top: 1.5rem; flex-wrap: wrap;">
+                            <div style="display: flex; gap: 0.75rem; align-items: center; margin-top: 1.5rem; flex-wrap: wrap;">
                                 <button type="submit" class="btn btn-primary">Save Notification Settings</button>
+                                <button type="button" class="btn btn-secondary" onclick="applyWebhookToAllInterfaces(this)">🌐 Apply to All Interfaces</button>
                                 <button type="button" class="btn btn-secondary" onclick="sendTestNotification(this)">🔔 Send Test Notification</button>
                             </div>
                         </form>
@@ -618,6 +651,10 @@
                             <div class="diag-stat-card">
                                 <div class="ip-stat-label">Kernel Daemon</div>
                                 <div class="ip-stat-value" style="color: var(--accent-green);">Zero-Downtime Active</div>
+                            </div>
+                            <div class="diag-stat-card">
+                                <div class="ip-stat-label">Config Drift Status</div>
+                                <div id="diag-drift-status" class="ip-stat-value" style="color: var(--text-muted);">Checking...</div>
                             </div>
                         </div>
 
@@ -791,8 +828,12 @@
                     <div style="color: var(--text-muted); font-size: 0.8em; margin-top: 0.25rem;">Matches the client device's WireGuard public key 1:1.</div>
                 </div>
                 <div class="form-group">
-                    <label>Pre-Shared Key (Optional - Leave blank to remove PSK)</label>
-                    <input type="text" id="edit-client-psk-input" class="form-input" placeholder="Base64 PSK or leave blank for none" spellcheck="false" autocomplete="off">
+                    <label>Pre-Shared Key (Optional - Leave blank to keep existing)</label>
+                    <input type="text" id="edit-client-psk-input" class="form-input" placeholder="Base64 PSK or leave blank" spellcheck="false" autocomplete="off">
+                    <label style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.45rem; font-size: 0.82rem; color: var(--text-muted); cursor: pointer;">
+                        <input type="checkbox" id="edit-client-clear-psk" style="width: 15px; height: 15px; cursor: pointer;">
+                        <span>Remove existing Pre-Shared Key</span>
+                    </label>
                 </div>
                 <div class="form-group">
                     <label>Assigned IP / Allowed IPs *</label>
@@ -801,6 +842,10 @@
                 <div class="form-group">
                     <label>Notes / Description</label>
                     <input type="text" id="edit-client-notes-input" class="form-input" placeholder="Optional notes">
+                </div>
+                <div class="form-group" style="flex-direction: row; align-items: center; gap: 0.65rem; background: rgba(255,255,255,0.02); padding: 0.65rem 0.75rem; border-radius: 8px; border: 1px solid var(--border-color);">
+                    <input type="checkbox" id="edit-client-mute-input" style="width: 16px; height: 16px; cursor: pointer;">
+                    <label for="edit-client-mute-input" style="margin: 0; cursor: pointer; font-size: 0.85rem;">🔕 Mute Online/Offline Webhook Alerts for this client</label>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
@@ -824,7 +869,7 @@
                         <button type="button" class="btn btn-secondary btn-sm" onclick="copyRemoteProbeCmd()">📋 Copy Probe Command</button>
                     </strong>
                     <p style="margin-top: 0.4rem; line-height: 1.4;">Paste this 1-line command in SSH terminal on the remote host to auto-generate keys & print its Public Key, Public Endpoint, and Subnets:</p>
-                    <textarea id="probe-cmd-text" class="form-input code-input" rows="4" readonly onclick="this.select()" style="font-size: 0.81rem; background: #090d16; color: #38bdf8; cursor: pointer; margin-top: 0.5rem; width: 100%; min-height: 100px; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; padding: 0.75rem; line-height: 1.45; font-family: var(--font-mono, monospace); white-space: pre-wrap; word-break: break-all; resize: vertical;" title="Click to select all text">(umask 077 && mkdir -p /etc/wireguard && chmod 700 /etc/wireguard && ([ -f /etc/wireguard/private.key ] || wg genkey > /etc/wireguard/private.key); wg pubkey < /etc/wireguard/private.key > /etc/wireguard/public.key && chmod 600 /etc/wireguard/*.key); echo -e "\n=== REMOTE HOST INFO ===" && echo "PUBLIC_KEY:  $(cat /etc/wireguard/public.key)" && echo "ENDPOINT:    $(curl -s --connect-timeout 3 https://api.ipify.org || curl -s --connect-timeout 3 ifconfig.me || echo 'YOUR_PUBLIC_IP'):51820" && echo "SUBNETS:     $( (ip -o route | awk '$1 ~ /\// && $1 !~ /^default|^169\.254|^127\./ {print $1}'; ip -o addr show | awk '$3 ~ /^inet/ && $4 !~ /^127\.|^169\.254/ {split($4, a, "/"); print a[1] "/32"}') | sort -u | head -n 5 | tr '\n' ',' | sed 's/,$//' )"</textarea>
+                    <textarea id="probe-cmd-text" class="form-input code-input" rows="4" readonly onclick="this.select()" style="font-size: 0.81rem; background: #090d16; color: #38bdf8; cursor: pointer; margin-top: 0.5rem; width: 100%; min-height: 100px; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 8px; padding: 0.75rem; line-height: 1.45; font-family: var(--font-mono, monospace); white-space: pre-wrap; word-break: break-all; resize: vertical;" title="Click to select all text">command -v wg >/dev/null 2>&1 || { S=""; [ "$(id -u)" -ne 0 ] && S="sudo"; if command -v apt-get >/dev/null 2>&1; then $S apt-get update -qq && $S apt-get install -y -qq wireguard-tools; elif command -v apk >/dev/null 2>&1; then $S apk add --no-cache wireguard-tools; elif command -v dnf >/dev/null 2>&1; then $S dnf install -y wireguard-tools; elif command -v yum >/dev/null 2>&1; then $S yum install -y wireguard-tools; fi; }; (umask 077 && mkdir -p /etc/wireguard && chmod 700 /etc/wireguard && ([ -s /etc/wireguard/private.key ] || wg genkey > /etc/wireguard/private.key) && wg pubkey < /etc/wireguard/private.key > /etc/wireguard/public.key && chmod 600 /etc/wireguard/*.key); PUB=$(cat /etc/wireguard/public.key 2>/dev/null); IP=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -s --connect-timeout 3 https://ifconfig.me 2>/dev/null || wget -qO- --timeout=3 https://api.ipify.org 2>/dev/null || echo 'YOUR_PUBLIC_IP'); ROUTES=$(ip -o route | awk '$1 ~ /\// && $1 !~ /^default|^169\.254|^127\./ {print $1}' | sort -u | head -n 3 | tr '\n' ',' | sed 's/,$//'); echo -e "\n=== REMOTE HOST INFO ===" && echo "PUBLIC_KEY:  ${PUB:-INSTALL_WIREGUARD_TOOLS}" && echo "ENDPOINT:    ${IP}:51820" && echo "SUBNETS:     ${ROUTES}"</textarea>
                 </div>
                 <div class="form-group">
                     <label>Target WireGuard Interface *</label>
@@ -880,8 +925,12 @@
                     <input type="text" id="edit-site-pubkey-input" class="form-input" required>
                 </div>
                 <div class="form-group">
-                    <label>Preshared Key (Optional)</label>
+                    <label>Preshared Key (Optional - Leave blank to keep existing)</label>
                     <input type="text" id="edit-site-psk-input" class="form-input" placeholder="Optional WireGuard Preshared Key">
+                    <label style="display: flex; align-items: center; gap: 0.5rem; margin-top: 0.45rem; font-size: 0.82rem; color: var(--text-muted); cursor: pointer;">
+                        <input type="checkbox" id="edit-site-clear-psk" style="width: 15px; height: 15px; cursor: pointer;">
+                        <span>Remove existing Pre-Shared Key</span>
+                    </label>
                 </div>
                 <div class="form-group">
                     <label>Remote Allowed IPs / Subnet Routes *</label>
@@ -894,6 +943,10 @@
                 <div class="form-group">
                     <label>Persistent Keepalive (Seconds)</label>
                     <input type="number" id="edit-site-keepalive-input" class="form-input" value="25">
+                </div>
+                <div class="form-group" style="flex-direction: row; align-items: center; gap: 0.65rem; background: rgba(255,255,255,0.02); padding: 0.65rem 0.75rem; border-radius: 8px; border: 1px solid var(--border-color);">
+                    <input type="checkbox" id="edit-site-mute-input" style="width: 16px; height: 16px; cursor: pointer;">
+                    <label for="edit-site-mute-input" style="margin: 0; cursor: pointer; font-size: 0.85rem;">🔕 Mute Online/Offline Webhook Alerts for this tunnel</label>
                 </div>
                 <div class="modal-footer">
                     <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
@@ -942,36 +995,6 @@
         </div>
     </div>
 
-    <!-- MODAL: EDIT CLIENT -->
-    <div id="modal-edit-client" class="modal-overlay">
-        <div class="modal-card">
-            <div class="modal-header">
-                <h3>Edit Client VPN Device</h3>
-                <button class="close-btn" onclick="closeModals()">&times;</button>
-            </div>
-            <form onsubmit="submitEditClient(event)">
-                <input type="hidden" id="edit-client-id">
-                <input type="hidden" id="edit-client-pubkey">
-                <div class="form-group">
-                    <label>Device / User Name *</label>
-                    <input type="text" id="edit-client-name-input" class="form-input" required>
-                </div>
-                <div class="form-group">
-                    <label>Assigned Tunnel IP Address *</label>
-                    <input type="text" id="edit-client-ip-input" class="form-input" required>
-                </div>
-                <div class="form-group">
-                    <label>Notes / Description</label>
-                    <input type="text" id="edit-client-notes-input" class="form-input" placeholder="Optional notes">
-                </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" onclick="closeModals()">Cancel</button>
-                    <button type="submit" class="btn btn-primary">Save Changes & Sync</button>
-                </div>
-            </form>
-        </div>
-    </div>
-
     <!-- MODAL: QR CODE & CONFIG -->
     <div id="modal-qr" class="modal-overlay">
         <div class="modal-card modal-lg">
@@ -1012,6 +1035,11 @@
             
             <div style="padding: 1rem 0;">
                 <!-- Test Target Card -->
+                <div id="iperf-peer-select-row" style="display: none; margin-bottom: 0.85rem;">
+                    <label style="display: block; font-size: 0.78rem; color: var(--text-secondary); margin-bottom: 0.35rem;">Benchmark Against Peer</label>
+                    <select id="iperf-peer-select" class="form-input" onchange="onIperfPeerSelectChange()" style="width: 100%; padding: 0.45rem 0.65rem; font-size: 0.88rem;"></select>
+                </div>
+
                 <div style="display: flex; justify-content: space-between; align-items: center; background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 8px; padding: 0.85rem 1rem; margin-bottom: 1.25rem;">
                     <div>
                         <div style="font-size: 0.75rem; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;">Target Peer / Subnet</div>
@@ -1082,6 +1110,18 @@
                     <div id="iperf-error-box" style="display: none; margin-top: 1rem; padding: 0.75rem; background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 6px; font-size: 0.8rem; color: #fca5a5; text-align: left;"></div>
                 </div>
 
+                <!-- MTU Optimizer Sweep Results -->
+                <div id="mtu-optimize-panel" style="display: none; background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 10px; padding: 1rem 1.1rem; margin-bottom: 1.25rem;">
+                    <div style="display: flex; justify-content: space-between; align-items: center; gap: 0.75rem; flex-wrap: wrap; margin-bottom: 0.65rem;">
+                        <div>
+                            <div style="font-weight: 700; font-size: 0.95rem; color: var(--accent-cyan);">🎯 MTU &amp; Speed Sweep Results</div>
+                            <div id="mtu-optimize-reason" style="font-size: 0.8rem; color: var(--text-secondary); margin-top: 2px;"></div>
+                        </div>
+                        <button type="button" id="mtu-apply-btn" class="btn btn-primary btn-sm" onclick="applyOptimizedMtu()" style="display: none; white-space: nowrap;">✅ Apply MTU</button>
+                    </div>
+                    <div id="mtu-optimize-table-wrap" style="overflow-x: auto;"></div>
+                </div>
+
                 <!-- Diagnostics & Troubleshooting Section -->
                 <div id="iperf-diag-container" style="display: none; background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); border-radius: 10px; padding: 1rem; margin-bottom: 1.25rem;">
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
@@ -1116,8 +1156,14 @@
                             <strong style="color: var(--accent-blue); font-size: 0.8rem;">⚡ 1-Line Remote Fix Command:</strong>
                             <button type="button" class="btn btn-primary btn-sm" onclick="copyIperfFixCommand()" style="font-size: 0.75rem; padding: 0.2rem 0.6rem;">📋 Copy Fix</button>
                         </div>
-                        <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.35rem;">Run this inside SSH on the remote machine to install & launch iperf3 in the background:</div>
+                        <div style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 0.35rem;">Run this inside SSH on the remote machine to install &amp; launch iperf3 (press <code style="color: #e2e8f0;">Ctrl+C</code> when done):</div>
                         <textarea id="iperf-diag-fix-text" class="form-input code-input" rows="2" readonly onclick="this.select()" style="font-size: 0.78rem; background: #090d16; color: #38bdf8; cursor: pointer; width: 100%; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 6px; padding: 0.4rem; font-family: var(--font-mono); resize: none;"></textarea>
+                        <div style="margin-top: 0.55rem; font-size: 0.74rem; color: var(--text-muted); line-height: 1.5; background: rgba(0, 0, 0, 0.25); padding: 0.5rem 0.65rem; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.08);">
+                            <div><strong style="color: var(--text-secondary);">🔥 If blocked by firewall on the remote host:</strong></div>
+                            <code style="display: block; color: #38bdf8; font-family: var(--font-mono); margin: 0.2rem 0;">sudo iptables -I INPUT -i wg0 -p tcp --dport 5201 -j ACCEPT</code>
+                            <div style="margin-top: 0.25rem;"><strong style="color: var(--text-secondary);">🧹 Remove the rule after testing:</strong></div>
+                            <code style="display: block; color: #fca5a5; font-family: var(--font-mono); margin-top: 0.2rem;">sudo iptables -D INPUT -i wg0 -p tcp --dport 5201 -j ACCEPT</code>
+                        </div>
                     </div>
 
                     <!-- Alternate Peer -> Hub Command -->
@@ -1140,9 +1186,12 @@
                 </div>
             </div>
 
-            <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center;">
+            <div class="modal-footer" style="display: flex; justify-content: space-between; align-items: center; gap: 0.5rem; flex-wrap: wrap;">
                 <button type="button" class="btn btn-secondary" onclick="closeModals()">Close</button>
-                <button type="button" id="iperf-start-btn" class="btn btn-primary" onclick="startIperfTest()" style="padding: 0.6rem 1.5rem; font-weight: 600;">⚡ Run Speedtest</button>
+                <div style="display: flex; gap: 0.5rem; align-items: center;">
+                    <button type="button" id="mtu-optimize-btn" class="btn btn-secondary" onclick="startMtuOptimize()" style="padding: 0.6rem 1.1rem; font-weight: 600;">🎯 Optimize MTU</button>
+                    <button type="button" id="iperf-start-btn" class="btn btn-primary" onclick="startIperfTest()" style="padding: 0.6rem 1.5rem; font-weight: 600;">⚡ Run Speedtest</button>
+                </div>
             </div>
         </div>
     </div>
@@ -1216,9 +1265,31 @@
         </div>
     </div>
 
+    <!-- MODAL: LOGIN (Shown when AUTH_PASSWORD is enabled) -->
+    <div id="modal-login" class="modal-overlay" style="z-index: 10000; backdrop-filter: blur(12px);">
+        <div class="modal-card" style="max-width: 400px;">
+            <div class="modal-header">
+                <h3>🔒 WireGuard WebUI Sign In</h3>
+            </div>
+            <p style="color: var(--text-muted); font-size: 0.88rem; margin-bottom: 1.1rem;">
+                Authentication is enabled for this portal. Enter your admin password to continue.
+            </p>
+            <form onsubmit="submitLogin(event)">
+                <div class="form-group">
+                    <label>Portal Password</label>
+                    <input type="password" id="login-password-input" class="form-input" placeholder="Enter password" required autocomplete="current-password">
+                </div>
+                <div id="login-error-msg" style="display: none; color: var(--accent-red); font-size: 0.85rem; margin-bottom: 0.85rem;"></div>
+                <div class="modal-footer">
+                    <button type="submit" class="btn btn-primary" style="width: 100%; justify-content: center;">Unlock Portal</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Toast Notifications Container -->
     <div id="toast-container" style="position: fixed; bottom: 2rem; right: 2rem; z-index: 9999; display: flex; flex-direction: column; gap: 0.5rem;"></div>
 
-    <script src="app.js?v=1.0.3"></script>
+    <script type="module" src="/js/main.js"></script>
 </body>
 </html>

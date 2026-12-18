@@ -6,16 +6,16 @@ This document tracks upcoming features, architectural improvements, and planned 
 
 ## 🔐 1. Authentication & Access Control
 
-- [ ] **Admin Authentication**:
-  - Optional password/token protection for WebUI (`AUTH_PASSWORD` or `SESSION_SECRET`).
-  - Session cookie or Bearer token support.
+- [x] **Admin Authentication**:
+  - Optional password/token protection for WebUI (`AUTH_PASSWORD`).
+  - `HttpOnly` session cookie (`wgui_session`) and Bearer token support.
 - [ ] **Role-Based Access Control (RBAC)**:
   - `Admin`: Full control (Interface, Peers, Engine, Config sync).
   - `Viewer / Read-Only`: Dashboard telemetry & topology view without modification rights.
   - `User Portal`: Self-service portal for users to view/download only their assigned peer config & QR code.
-- [ ] **SSO / OIDC Integration**:
-  - Support OAuth2/OIDC providers (Authentik, Authelia, Keycloak, GitHub, Google).
-  - Reverse proxy header authentication (`X-Forwarded-User`, `Remote-User`).
+- [x] **Reverse Proxy Header Authentication**:
+  - Reverse proxy header authentication (`AUTH_PROXY_HEADER`, e.g. `X-Forwarded-User`, `Remote-User`).
+  - [ ] Full OAuth2/OIDC flow (Authentik, Authelia, Keycloak, GitHub, Google).
 
 ---
 
@@ -72,9 +72,12 @@ This document tracks upcoming features, architectural improvements, and planned 
   - [x] Checked `wg show all dump` polling with SSH poll-failure isolation (preserves cache and skips transition checks on errors).
   - [x] 5-poll offline confirmation debounce (~10s), 60s startup offline grace window, and disabled-peer exclusion.
   - [x] 3-attempt retrying `curl` webhook delivery with HTTP 2xx verification, timeouts, and `PEER_ONLINE`/`PEER_OFFLINE` audit logging.
-- [ ] **Prometheus Metrics Endpoint**:
-  - Expose `/api/metrics` (or `/metrics`) for Prometheus scraping and Grafana dashboards.
-  - Metrics: Total Rx/Tx bytes, active peer count, handshake timestamps, ping RTTs.
+- [x] **Prometheus Metrics Endpoint**:
+  - Expose `/api/metrics` and `/metrics` for Prometheus scraping and Grafana dashboards.
+  - Metrics: Total Rx/Tx bytes, active/enabled peer status, handshake timestamps, current speeds, ping RTTs.
+- [x] **Per-Interface Bandwidth History & Per-Peer Notification Muting**:
+  - Per-interface `bandwidth_history` tracking (`?interface_id=`) with automatic aggregate fallback.
+  - Per-peer notification mute toggle (`POST /api/peers/:id/mute`) and multi-interface webhook broadcast (`POST /api/notifications/apply-all`).
 - [ ] **Per-Peer Historical Bandwidth & Quotas**:
   - Hourly / Daily / Monthly bandwidth breakdown per individual peer.
   - Optional monthly transfer quota limits (with alert/auto-disable on threshold).
@@ -125,8 +128,8 @@ This document tracks upcoming features, architectural improvements, and planned 
   - [ ] Responsive card grid margins and touch-friendly targets for mobile browsers.
 - [ ] **Theme Selector**:
   - [ ] Dark Mode (current default), Cyberpunk/Neon Dark, and Clean Light Mode.
-- [ ] **Real-Time WebSockets / SSE**:
-  - [ ] Server-Sent Events (SSE) or WebSockets for continuous telemetry streaming.
+- [x] **Real-Time WebSockets / SSE**:
+  - [x] Server-Sent Events (`/api/events` SSE) for continuous telemetry streaming with automatic polling fallback.
 - [ ] **PWA (Progressive Web App) Support**:
   - [ ] Web app manifest and service worker for mobile home screen installation.
 
@@ -175,8 +178,9 @@ This document tracks upcoming features, architectural improvements, and planned 
   - [x] Automated `cargo test` and `cargo check` validation workflow.
   - [x] Multi-architecture Docker builds (`linux/amd64`, `linux/arm64` for Raspberry Pi) published automatically to GHCR (`ghcr.io/ahmaddxb/wireguard-ui`).
   - [x] Automated Musl static binary compilation (`x86_64` & `aarch64`) with automated GitHub Releases publishing on tag.
-- [ ] **Unit & Integration Tests**:
-  - [x] Alert state SQLite round-trip (`store::tests::peer_alert_states_round_trip`) and transition state machine tests (`wg_engine::tests` debounce, startup grace, and restart recovery).
-  - IP allocation collision tests.
-  - Zero-downtime `wg syncconf` configuration parser tests.
-  - SQLite schema migration regression tests.
+- [x] **Unit & Integration Tests**:
+  - [x] Alert state SQLite round-trip (`store::tests::peer_alert_states_round_trip`), mute/cleanup, per-interface history & online backup (`VACUUM INTO`) tests.
+  - [x] Input validation (`validation::tests`), auth/session (`auth::tests`), transition state machine, config drift, and Prometheus escaping tests (`wg_engine::tests`).
+  - [ ] IP allocation collision tests.
+  - [ ] Zero-downtime `wg syncconf` configuration parser tests.
+  - [ ] SQLite schema migration regression tests.

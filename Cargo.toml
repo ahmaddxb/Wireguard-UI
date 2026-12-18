@@ -1,6 +1,6 @@
 [package]
 name = "wireguard-ui"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 
 [dependencies]
@@ -17,3 +17,4 @@ rand = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 mime_guess = "2.0"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }

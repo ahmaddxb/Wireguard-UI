@@ -319,7 +319,7 @@ pub fn build_server_config(
 
 pub fn get_remote_probe_command(next_ip: &str) -> String {
     format!(
-        "(umask 077 && mkdir -p /etc/wireguard && chmod 700 /etc/wireguard && ([ -f /etc/wireguard/private.key ] || wg genkey > /etc/wireguard/private.key); wg pubkey < /etc/wireguard/private.key > /etc/wireguard/public.key && chmod 600 /etc/wireguard/*.key); echo -e \"\\n=== REMOTE HOST INFO ===\" && echo \"PUBLIC_KEY:  $(cat /etc/wireguard/public.key)\" && echo \"ENDPOINT:    $(curl -s --connect-timeout 3 https://api.ipify.org || curl -s --connect-timeout 3 ifconfig.me || echo 'YOUR_PUBLIC_IP'):51820\" && echo \"SUBNETS:     {},$(ip -o route | awk '$1 ~ /\\// && $1 !~ /^default|^169\\.254|^127\\./ {{print $1}}' | head -n 3 | tr '\\n' ',' | sed 's/,$//')\"",
+        "command -v wg >/dev/null 2>&1 || {{ S=\"\"; [ \"$(id -u)\" -ne 0 ] && S=\"sudo\"; if command -v apt-get >/dev/null 2>&1; then $S apt-get update -qq && $S apt-get install -y -qq wireguard-tools; elif command -v apk >/dev/null 2>&1; then $S apk add --no-cache wireguard-tools; elif command -v dnf >/dev/null 2>&1; then $S dnf install -y wireguard-tools; elif command -v yum >/dev/null 2>&1; then $S yum install -y wireguard-tools; elif command -v pacman >/dev/null 2>&1; then $S pacman -Sy --noconfirm wireguard-tools; fi; }}; (umask 077 && mkdir -p /etc/wireguard && chmod 700 /etc/wireguard && ([ -s /etc/wireguard/private.key ] || wg genkey > /etc/wireguard/private.key) && wg pubkey < /etc/wireguard/private.key > /etc/wireguard/public.key && chmod 600 /etc/wireguard/*.key); PUB=$(cat /etc/wireguard/public.key 2>/dev/null); IP=$(curl -s --connect-timeout 3 https://api.ipify.org 2>/dev/null || curl -s --connect-timeout 3 https://ifconfig.me 2>/dev/null || wget -qO- --timeout=3 https://api.ipify.org 2>/dev/null || echo 'YOUR_PUBLIC_IP'); ROUTES=$(ip -o route | awk '$1 ~ /\\// && $1 !~ /^default|^169\\.254|^127\\./ {{print $1}}' | sort -u | head -n 3 | tr '\\n' ',' | sed 's/,$//'); echo -e \"\\n=== REMOTE HOST INFO ===\" && echo \"PUBLIC_KEY:  ${{PUB:-INSTALL_WIREGUARD_TOOLS}}\" && echo \"ENDPOINT:    ${{IP}}:51820\" && echo \"SUBNETS:     {}${{ROUTES:+,$ROUTES}}\"",
         next_ip
     )
 }
@@ -338,6 +338,28 @@ pub fn get_hub_endpoint(iface: &crate::models::WgInterface) -> String {
         return format!("{}:{}", host, iface.listen_port);
     }
     format!("10.1.100.90:{}", iface.listen_port)
+}
+
+fn normalize_network_cidr(cidr: &str) -> String {
+    let trimmed = cidr.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        if let (Ok(ip), Ok(prefix)) = (ip_part.trim().parse::<std::net::IpAddr>(), prefix_part.trim().parse::<u32>()) {
+            match ip {
+                std::net::IpAddr::V4(v4) if prefix <= 32 => {
+                    let mask = if prefix == 0 { 0 } else { (!0u32) << (32 - prefix) };
+                    let net = std::net::Ipv4Addr::from(u32::from(v4) & mask);
+                    return format!("{}/{}", net, prefix);
+                }
+                std::net::IpAddr::V6(v6) if prefix <= 128 => {
+                    let mask = if prefix == 0 { 0 } else { (!0u128) << (128 - prefix) };
+                    let net = std::net::Ipv6Addr::from(u128::from(v6) & mask);
+                    return format!("{}/{}", net, prefix);
+                }
+                _ => {}
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 pub fn build_site_config(
@@ -363,17 +385,20 @@ pub fn build_site_config(
             }
         });
 
-    let mut allowed_ips_list: Vec<String> = vec![iface.address_pool.clone()];
+    let mut allowed_ips_list: Vec<String> = vec![normalize_network_cidr(&iface.address_pool)];
     if let Some(ref v6) = iface.address_pool_v6 {
         if !v6.trim().is_empty() {
-            allowed_ips_list.push(v6.trim().to_string());
+            allowed_ips_list.push(normalize_network_cidr(v6));
         }
     }
     if let Some(ref subnets) = iface.hub_subnets {
         for s in subnets.split(',') {
             let s_trim = s.trim();
-            if !s_trim.is_empty() && !allowed_ips_list.contains(&s_trim.to_string()) {
-                allowed_ips_list.push(s_trim.to_string());
+            if !s_trim.is_empty() {
+                let norm = normalize_network_cidr(s_trim);
+                if !allowed_ips_list.contains(&norm) {
+                    allowed_ips_list.push(norm);
+                }
             }
         }
     }
@@ -399,6 +424,11 @@ pub fn build_site_config(
     conf.push_str("# Central WireGuard Hub Gateway Node\n");
     conf.push_str("[Peer]\n");
     conf.push_str(&format!("PublicKey = {}\n", iface.public_key));
+    if let Some(ref psk) = peer.preshared_key {
+        if !psk.trim().is_empty() {
+            conf.push_str(&format!("PresharedKey = {}\n", psk.trim()));
+        }
+    }
     conf.push_str(&format!("Endpoint = {}\n", hub_endpoint));
     conf.push_str(&format!("AllowedIPs = {}\n", hub_allowed_ips));
     conf.push_str(&format!("PersistentKeepalive = {}\n", peer.persistent_keepalive));
@@ -469,6 +499,10 @@ fn is_covered_by_interface_pool_v6(cidr: &str, pool_opt: Option<&str>) -> bool {
 }
 
 pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crate::models::WgPeer]) -> String {
+    let safe_iface = match crate::validation::validate_interface_id(&iface.id) {
+        Ok(id) => id,
+        Err(_) => return String::new(),
+    };
     let mut ipv4_routes: Vec<String> = Vec::new();
     let mut ipv6_routes: Vec<String> = Vec::new();
 
@@ -477,10 +511,10 @@ pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crat
             continue;
         }
         for cidr_raw in peer.allowed_ips.split(',') {
-            let cidr = cidr_raw.trim();
-            if cidr.is_empty() {
+            let Ok(cidr_norm) = crate::validation::validate_single_cidr(cidr_raw) else {
                 continue;
-            }
+            };
+            let cidr = cidr_norm.as_str();
             // CRITICAL: Protect default gateway / host connectivity
             if cidr == "0.0.0.0/0" || cidr == "::/0" || cidr.eq_ignore_ascii_case("default") {
                 continue;
@@ -490,16 +524,16 @@ pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crat
                 if is_covered_by_interface_pool_v6(cidr, iface.address_pool_v6.as_deref()) {
                     continue;
                 }
-                if !ipv6_routes.contains(&cidr.to_string()) {
-                    ipv6_routes.push(cidr.to_string());
+                if !ipv6_routes.contains(&cidr_norm) {
+                    ipv6_routes.push(cidr_norm);
                 }
             } else if cidr.contains('.') {
                 // If it's a /32 client IP already covered by the interface connected IPv4 pool, skip adding redundant host route
                 if is_covered_by_interface_pool_v4(cidr, &iface.address_pool) {
                     continue;
                 }
-                if !ipv4_routes.contains(&cidr.to_string()) {
-                    ipv4_routes.push(cidr.to_string());
+                if !ipv4_routes.contains(&cidr_norm) {
+                    ipv4_routes.push(cidr_norm);
                 }
             }
         }
@@ -508,11 +542,11 @@ pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crat
     let mut script = String::new();
     // 1. Add / update all desired IPv4 routes
     for r in &ipv4_routes {
-        script.push_str(&format!("ip -4 route replace {} dev {} 2>/dev/null || true\n", r, iface.id));
+        script.push_str(&format!("ip -4 route replace {} dev {} 2>/dev/null || true\n", r, safe_iface));
     }
     // 2. Add / update all desired IPv6 routes
     for r in &ipv6_routes {
-        script.push_str(&format!("ip -6 route replace {} dev {} 2>/dev/null || true\n", r, iface.id));
+        script.push_str(&format!("ip -6 route replace {} dev {} 2>/dev/null || true\n", r, safe_iface));
     }
 
     // 3. Remove stale IPv4 routes (ignoring kernel-assigned interface addresses/subnets)
@@ -527,7 +561,7 @@ pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crat
            ip -4 route del \"$cur\" dev {} 2>/dev/null || true\n\
          fi\n\
        done\n",
-        iface.id, v4_list, iface.id
+        safe_iface, v4_list, safe_iface
     ));
 
     // 4. Remove stale IPv6 routes (ignoring kernel-assigned link-local/subnets)
@@ -542,71 +576,85 @@ pub fn build_route_sync_script(iface: &crate::models::WgInterface, peers: &[crat
            ip -6 route del \"$cur\" dev {} 2>/dev/null || true\n\
          fi\n\
        done\n",
-        iface.id, v6_list, iface.id
+        safe_iface, v6_list, safe_iface
     ));
 
     script
 }
 
-pub fn apply_wireguard_config(iface: &crate::models::WgInterface, peers: &[crate::models::WgPeer], force_restart: bool) {
+pub fn apply_wireguard_config(
+    iface: &crate::models::WgInterface,
+    peers: &[crate::models::WgPeer],
+    force_restart: bool,
+) -> Result<String, String> {
+    let safe_id = crate::validation::validate_interface_id(&iface.id)?;
     let conf = build_server_config(iface, peers);
     let route_script = build_route_sync_script(iface, peers);
 
-    let conf_path = format!("/etc/wireguard/{}.conf", iface.id);
+    let conf_path = format!("/etc/wireguard/{}.conf", safe_id);
     if let Err(e) = std::fs::write(&conf_path, &conf) {
         tracing::warn!("Could not write {}: {}", conf_path, e);
     } else {
         tracing::info!("Updated {}", conf_path);
     }
 
-    if is_ssh_sync_enabled() {
+    let sync_body = if force_restart {
+        format!(
+            "wg-quick down {0} 2>/dev/null || true\nwg-quick up {0}\nSYNC_RC=$?\nif [ \"$SYNC_RC\" -ne 0 ]; then exit \"$SYNC_RC\"; fi\n{1}",
+            safe_id, route_script
+        )
+    } else {
+        format!(
+            "if ip link show dev {0} >/dev/null 2>&1; then\n  wg-quick strip {0} > /tmp/{0}_strip.conf && wg syncconf {0} /tmp/{0}_strip.conf\nelse\n  wg-quick up {0}\nfi\nSYNC_RC=$?\nif [ \"$SYNC_RC\" -ne 0 ]; then exit \"$SYNC_RC\"; fi\n{1}",
+            safe_id, route_script
+        )
+    };
+
+    let output = if is_ssh_sync_enabled() {
         let ssh_target = get_ssh_target();
-        let proxmox_cmd = if force_restart {
-            format!(
-                "cat << 'EOF' > /etc/wireguard/{0}.conf\n{1}\nEOF\nwg-quick down {0} 2>/dev/null; wg-quick up {0} 2>/dev/null\n{2}",
-                iface.id,
-                conf,
-                route_script,
-            )
-        } else {
-            format!(
-                "cat << 'EOF' > /etc/wireguard/{0}.conf\n{1}\nEOF\nwg-quick strip {0} > /tmp/{0}_strip.conf 2>/dev/null && wg syncconf {0} /tmp/{0}_strip.conf 2>/dev/null || (wg-quick down {0} 2>/dev/null; wg-quick up {0} 2>/dev/null) 2>/dev/null\n{2}",
-                &iface.id,
-                &conf,
-                &route_script,
-            )
-        };
-        match std::process::Command::new("ssh")
+        let proxmox_cmd = format!(
+            "cat << 'EOF' > /etc/wireguard/{0}.conf\n{1}\nEOF\n{2}",
+            safe_id, conf, sync_body
+        );
+        std::process::Command::new("ssh")
             .args(ssh_cmd_args(&ssh_target, &proxmox_cmd))
             .output()
-        {
-            Ok(out) => {
-                tracing::info!(
-                    "SSH sync to {} status: {}, stdout: {}, stderr: {}",
-                    ssh_target,
-                    out.status,
-                    String::from_utf8_lossy(&out.stdout).trim(),
-                    String::from_utf8_lossy(&out.stderr).trim()
-                );
-            }
-            Err(e) => {
-                tracing::warn!("Failed to execute SSH sync to {}: {}", ssh_target, e);
-            }
-        }
+            .map_err(|e| format!("Failed to execute SSH sync to {}: {}", ssh_target, e))?
     } else {
-        let local_cmd = if force_restart {
-            format!("wg-quick down {0} 2>/dev/null; wg-quick up {0} 2>/dev/null\n{1}", iface.id, route_script)
+        std::process::Command::new("sh")
+            .args(["-c", &sync_body])
+            .output()
+            .map_err(|e| format!("Failed to execute local sync for {}: {}", safe_id, e))?
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter(|l| !l.contains("ControlSocket") || !l.contains("disabling multiplexing"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    if !output.status.success() {
+        let detail = if !stderr_str.is_empty() {
+            stderr_str
+        } else if !stdout_str.is_empty() {
+            stdout_str
         } else {
-            format!(
-                "wg-quick strip {0} > /tmp/{0}_strip.conf 2>/dev/null && wg syncconf {0} /tmp/{0}_strip.conf 2>/dev/null || (wg-quick down {0} 2>/dev/null; wg-quick up {0} 2>/dev/null) 2>/dev/null || true\n{1}",
-                iface.id,
-                route_script
-            )
+            format!("exit status {}", output.status)
         };
-        let _ = std::process::Command::new("sh")
-            .args(["-c", &local_cmd])
-            .output();
+        tracing::warn!("WireGuard sync failed for {}: {}", safe_id, detail);
+        return Err(detail);
     }
+
+    tracing::info!(
+        "WireGuard sync for {} succeeded (stdout: {}, stderr: {})",
+        safe_id,
+        stdout_str,
+        stderr_str
+    );
+    Ok(stdout_str)
 }
 
 pub fn detect_hub_subnets() -> Vec<String> {
@@ -743,6 +791,7 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
                     crate::models::PeerType::Client
                 };
 
+                let has_psk = peer_psk.as_deref().map_or(false, |s| !s.trim().is_empty());
                 peers.push(crate::models::WgPeer {
                     id: format!("peer-{}", rand::random::<u32>()),
                     interface_id: "wg0".to_string(),
@@ -751,6 +800,8 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
                     public_key: peer_pubkey.clone(),
                     private_key: None,
                     preshared_key: peer_psk.clone(),
+                    has_preshared_key: has_psk,
+                    notifications_muted: false,
                     allowed_ips: peer_allowed_ips.clone(),
                     endpoint: peer_endpoint.clone(),
                     persistent_keepalive: peer_keepalive,
@@ -816,6 +867,7 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
             crate::models::PeerType::Client
         };
 
+        let has_psk = peer_psk.as_deref().map_or(false, |s| !s.trim().is_empty());
         peers.push(crate::models::WgPeer {
             id: format!("peer-{}", rand::random::<u32>()),
             interface_id: "wg0".to_string(),
@@ -824,6 +876,8 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
             public_key: peer_pubkey,
             private_key: None,
             preshared_key: peer_psk,
+            has_preshared_key: has_psk,
+            notifications_muted: false,
             allowed_ips: peer_allowed_ips,
             endpoint: peer_endpoint,
             persistent_keepalive: peer_keepalive,
@@ -843,8 +897,7 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
         return None;
     }
 
-    // Generate public key pseudo representation for interface
-    let (_, pub_key) = generate_keypair();
+    let pub_key = derive_public_key(&priv_key).unwrap_or_else(|| generate_keypair().1);
 
     let iface = crate::models::WgInterface {
         id: "wg0".to_string(),
@@ -858,6 +911,7 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
         post_down,
         webhook_url: None,
         webhook_token: None,
+        has_webhook_token: false,
         gateway_endpoint: None,
         hub_subnets: None,
         mtu: Some(1420),
@@ -871,8 +925,12 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
     Some(ParsedWgConf { interface: iface, peers })
 }
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, MutexGuard};
+
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 static PREV_STATS: Mutex<Option<HashMap<String, (u64, u64, std::time::Instant)>>> = Mutex::new(None);
 static PING_CACHE: Mutex<Option<HashMap<String, (Option<u32>, std::time::Instant)>>> = Mutex::new(None);
@@ -880,6 +938,7 @@ static LIVE_STATS_CACHE: Mutex<Option<HashMap<String, LivePeerStat>>> = Mutex::n
 
 #[derive(Clone, Debug)]
 pub struct LivePeerStat {
+    pub interface_id: String,
     #[allow(dead_code)]
     pub public_key: String,
     pub endpoint: Option<String>,
@@ -891,36 +950,76 @@ pub struct LivePeerStat {
     pub ping_latency_ms: Option<u32>,
 }
 
-pub fn ping_peer_ip(ip_subnet: &str) -> Option<u32> {
+fn extract_primary_ip(ip_subnet: &str) -> Option<String> {
     let raw_ip = ip_subnet.split(',').next()?.trim();
     let clean_ip = raw_ip.split('/').next()?.trim();
     if clean_ip.is_empty() {
         return None;
     }
+    clean_ip.parse::<std::net::IpAddr>().ok().map(|ip| ip.to_string())
+}
 
+fn get_cached_ping(ip_subnet: &str) -> Option<u32> {
+    let clean_ip = extract_primary_ip(ip_subnet)?;
     let now = std::time::Instant::now();
-    {
-        let mut guard = PING_CACHE.lock().unwrap();
-        let cache = guard.get_or_insert_with(HashMap::new);
-        if let Some((cached_val, cached_time)) = cache.get(clean_ip) {
-            if now.duration_since(*cached_time).as_secs() < 15 {
+    let guard = lock_or_recover(&PING_CACHE);
+    if let Some(ref cache) = *guard {
+        if let Some((cached_val, cached_time)) = cache.get(&clean_ip) {
+            if now.duration_since(*cached_time).as_secs() < 60 {
                 return *cached_val;
             }
         }
     }
+    None
+}
 
+fn parse_ping_rtt_ms(out_str: &str) -> Option<u32> {
+    if let Some(pos) = out_str.find("time=") {
+        let after = &out_str[pos + 5..];
+        let num_str = after.split_whitespace().next()?;
+        num_str
+            .trim_end_matches("ms")
+            .parse::<f64>()
+            .ok()
+            .map(|ms| ms.round() as u32)
+    } else if let Some(pos) = out_str.find("rtt min/avg/max") {
+        let after = &out_str[pos..];
+        if let Some(eq_pos) = after.find('=') {
+            let values = &after[eq_pos + 1..];
+            let parts: Vec<&str> = values.trim().split('/').collect();
+            if parts.len() >= 2 {
+                parts[1]
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|avg| avg.round() as u32)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+async fn ping_ip_async(clean_ip: String) -> Option<u32> {
+    let validated_ip = clean_ip.parse::<std::net::IpAddr>().ok()?.to_string();
     let is_ssh = is_ssh_sync_enabled();
     let ssh_target = get_ssh_target();
 
     let output = if is_ssh {
-        std::process::Command::new("ssh")
-            .args(ssh_cmd_args(&ssh_target, &format!("ping -c 1 -W 1 {}", clean_ip)))
+        tokio::process::Command::new("ssh")
+            .args(ssh_cmd_args(&ssh_target, &format!("ping -c 1 -W 1 {}", validated_ip)))
             .output()
+            .await
             .ok()?
     } else {
-        std::process::Command::new("ping")
-            .args(["-c", "1", "-W", "1", clean_ip])
+        tokio::process::Command::new("ping")
+            .args(["-c", "1", "-W", "1", &validated_ip])
             .output()
+            .await
             .ok()?
     };
 
@@ -928,41 +1027,21 @@ pub fn ping_peer_ip(ip_subnet: &str) -> Option<u32> {
         None
     } else {
         let out_str = String::from_utf8_lossy(&output.stdout);
-        if let Some(pos) = out_str.find("time=") {
-            let after = &out_str[pos + 5..];
-            let num_str = after.split_whitespace().next()?;
-            num_str.parse::<f64>().ok().map(|ms| ms.round() as u32)
-        } else if let Some(pos) = out_str.find("rtt min/avg/max") {
-            let after = &out_str[pos..];
-            if let Some(eq_pos) = after.find('=') {
-                let values = &after[eq_pos + 1..];
-                let parts: Vec<&str> = values.trim().split('/').collect();
-                if parts.len() >= 2 {
-                    parts[1].trim().parse::<f64>().ok().map(|avg| avg.round() as u32)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        parse_ping_rtt_ms(&out_str)
     };
 
-    {
-        let mut guard = PING_CACHE.lock().unwrap();
-        let cache = guard.get_or_insert_with(HashMap::new);
-        cache.insert(clean_ip.to_string(), (result, now));
-    }
-
+    let now = std::time::Instant::now();
+    let mut guard = lock_or_recover(&PING_CACHE);
+    let cache = guard.get_or_insert_with(HashMap::new);
+    cache.insert(validated_ip, (result, now));
     result
 }
 
 /// Instant retrieval of live WireGuard statistics directly from in-memory cache (0ms latency).
 /// If cache is empty upon startup, automatically triggers a synchronous refresh.
 pub fn fetch_live_wireguard_stats() -> HashMap<String, LivePeerStat> {
-    if let Ok(guard) = LIVE_STATS_CACHE.lock() {
+    {
+        let guard = lock_or_recover(&LIVE_STATS_CACHE);
         if let Some(ref cached) = *guard {
             return cached.clone();
         }
@@ -977,10 +1056,9 @@ pub fn refresh_live_wireguard_stats() -> HashMap<String, LivePeerStat> {
         Ok(stats) => stats,
         Err(err) => {
             tracing::warn!("Live WireGuard stats refresh failed: {}", err);
-            if let Ok(guard) = LIVE_STATS_CACHE.lock() {
-                if let Some(ref cached) = *guard {
-                    return cached.clone();
-                }
+            let guard = lock_or_recover(&LIVE_STATS_CACHE);
+            if let Some(ref cached) = *guard {
+                return cached.clone();
             }
             HashMap::new()
         }
@@ -1019,20 +1097,21 @@ pub fn refresh_live_wireguard_stats_checked() -> Result<HashMap<String, LivePeer
     }
 
     let now_instant = std::time::Instant::now();
-    let mut prev_map_guard = PREV_STATS.lock().unwrap();
+    let mut prev_map_guard = lock_or_recover(&PREV_STATS);
     let prev_map = prev_map_guard.get_or_insert_with(HashMap::new);
 
     for line in conf_str.lines() {
         let parts: Vec<&str> = line.split('\t').collect();
-        let (pubkey, endpoint, allowed_ips, hs_ts, rx, tx) = if parts.len() >= 9 {
+        let (iface_id, pubkey, endpoint, allowed_ips, hs_ts, rx, tx) = if parts.len() >= 9 {
             // "wg show all dump" format (interface prefix)
+            let iface_id = parts[0].to_string();
             let pubkey = parts[1].to_string();
             let endpoint = if parts[3] != "(none)" && !parts[3].is_empty() { Some(parts[3].to_string()) } else { None };
             let allowed_ips = parts[4].to_string();
             let hs_ts: i64 = parts[5].parse().unwrap_or(0);
             let rx: u64 = parts[6].parse().unwrap_or(0);
             let tx: u64 = parts[7].parse().unwrap_or(0);
-            (pubkey, endpoint, allowed_ips, hs_ts, rx, tx)
+            (iface_id, pubkey, endpoint, allowed_ips, hs_ts, rx, tx)
         } else if parts.len() >= 8 {
             // "wg show <iface> dump" format (no interface prefix)
             let pubkey = parts[0].to_string();
@@ -1041,14 +1120,15 @@ pub fn refresh_live_wireguard_stats_checked() -> Result<HashMap<String, LivePeer
             let hs_ts: i64 = parts[4].parse().unwrap_or(0);
             let rx: u64 = parts[5].parse().unwrap_or(0);
             let tx: u64 = parts[6].parse().unwrap_or(0);
-            (pubkey, endpoint, allowed_ips, hs_ts, rx, tx)
+            ("wg0".to_string(), pubkey, endpoint, allowed_ips, hs_ts, rx, tx)
         } else {
             continue;
         };
 
         let last_handshake = if hs_ts > 0 { Some(hs_ts) } else { None };
+        // Non-blocking read from PING_CACHE; active peers are pinged concurrently in the background ping loop.
         let ping_latency_ms = if last_handshake.is_some() {
-            ping_peer_ip(&allowed_ips)
+            get_cached_ping(&allowed_ips)
         } else {
             None
         };
@@ -1069,6 +1149,7 @@ pub fn refresh_live_wireguard_stats_checked() -> Result<HashMap<String, LivePeer
         prev_map.insert(pubkey.clone(), (rx, tx, now_instant));
 
         results.insert(pubkey.clone(), LivePeerStat {
+            interface_id: iface_id,
             public_key: pubkey,
             endpoint,
             last_handshake,
@@ -1081,16 +1162,66 @@ pub fn refresh_live_wireguard_stats_checked() -> Result<HashMap<String, LivePeer
     }
 
     // Save snapshot to memory cache
-    if let Ok(mut guard) = LIVE_STATS_CACHE.lock() {
+    {
+        let mut guard = lock_or_recover(&LIVE_STATS_CACHE);
         *guard = Some(results.clone());
     }
 
     Ok(results)
 }
 
-/// Start high-performance asynchronous background telemetry loop (2s poll, 60s bandwidth sample)
-pub fn start_background_telemetry_loop(store: crate::store::DbStore) {
+/// Start high-performance asynchronous background telemetry loop (2s poll, 15s parallel active ping, 60s bandwidth sample)
+pub fn start_background_telemetry_loop(
+    store: crate::store::DbStore,
+    events_tx: tokio::sync::broadcast::Sender<String>,
+) {
     PROCESS_START.get_or_init(std::time::Instant::now);
+
+    // Parallel active-only ICMP ping worker (runs every 15s without stalling the 2s telemetry loop)
+    let ping_store = store.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
+        loop {
+            ping_interval.tick().await;
+            let live_stats = {
+                let guard = lock_or_recover(&LIVE_STATS_CACHE);
+                guard.clone().unwrap_or_default()
+            };
+            let peers = ping_store.get_peers().unwrap_or_default();
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+
+            let mut target_ips: HashSet<String> = HashSet::new();
+            for peer in peers {
+                if !peer.enabled {
+                    continue;
+                }
+                if let Some(stat) = live_stats.get(&peer.public_key) {
+                    let is_active = stat
+                        .last_handshake
+                        .map_or(false, |ts| (now_sec - ts) < HANDSHAKE_ONLINE_TTL_SECS);
+                    if is_active {
+                        if let Some(ip) = extract_primary_ip(&peer.allowed_ips) {
+                            target_ips.insert(ip);
+                        }
+                    }
+                }
+            }
+
+            let mut handles = Vec::with_capacity(target_ips.len());
+            for ip in target_ips {
+                handles.push(tokio::spawn(async move {
+                    let _ = ping_ip_async(ip).await;
+                }));
+            }
+            for handle in handles {
+                let _ = handle.await;
+            }
+        }
+    });
 
     tokio::spawn(async move {
         // Initial warmup
@@ -1109,53 +1240,109 @@ pub fn start_background_telemetry_loop(store: crate::store::DbStore) {
 
             match poll_res {
                 Ok(live_stats) => {
-                    // 2. Continuous online/offline transition checking and webhook alerts
-                    if let Ok(interfaces) = store.get_interfaces() {
-                        for iface in interfaces {
-                            if let Ok(mut peers) = store.get_peers_by_interface(&iface.id) {
-                                for peer in peers.iter_mut() {
-                                    if let Some(stat) = live_stats.get(&peer.public_key) {
-                                        peer.bytes_rcvd = stat.bytes_rcvd;
-                                        peer.bytes_sent = stat.bytes_sent;
-                                        peer.rx_speed_bps = stat.rx_speed_bps;
-                                        peer.tx_speed_bps = stat.tx_speed_bps;
-                                        peer.last_handshake = stat.last_handshake;
-                                        peer.ping_latency_ms = stat.ping_latency_ms;
-                                        if stat.endpoint.is_some() {
-                                            peer.endpoint = stat.endpoint.clone();
-                                        }
-                                    }
-                                }
-                                check_peer_transitions_and_notify(
-                                    &store,
-                                    &peers,
-                                    iface.webhook_url.as_deref(),
-                                    iface.webhook_token.as_deref(),
-                                );
+                    let interfaces = store.get_interfaces().unwrap_or_default();
+                    let mut all_peers = store.get_peers().unwrap_or_default();
+
+                    for peer in all_peers.iter_mut() {
+                        if let Some(stat) = live_stats.get(&peer.public_key) {
+                            peer.bytes_rcvd = stat.bytes_rcvd;
+                            peer.bytes_sent = stat.bytes_sent;
+                            peer.rx_speed_bps = stat.rx_speed_bps;
+                            peer.tx_speed_bps = stat.tx_speed_bps;
+                            peer.last_handshake = stat.last_handshake;
+                            peer.ping_latency_ms = stat.ping_latency_ms;
+                            if stat.endpoint.is_some() {
+                                peer.endpoint = stat.endpoint.clone();
                             }
                         }
                     }
 
-                    // 3. Every 60 seconds (30 ticks), record aggregate bandwidth sample into SQLite database
+                    // 2. Continuous online/offline transition checking and webhook alerts per interface
+                    let mut overviews: Vec<crate::models::InterfaceOverview> = Vec::with_capacity(interfaces.len());
+                    for iface in &interfaces {
+                        let iface_peers: Vec<crate::models::WgPeer> = all_peers
+                            .iter()
+                            .filter(|p| p.interface_id == iface.id)
+                            .cloned()
+                            .collect();
+
+                        check_peer_transitions_and_notify(
+                            &store,
+                            &iface_peers,
+                            iface.webhook_url.as_deref(),
+                            iface.webhook_token.as_deref(),
+                        );
+
+                        let total_clients = iface_peers
+                            .iter()
+                            .filter(|p| p.peer_type == crate::models::PeerType::Client)
+                            .count();
+                        let active_clients = iface_peers
+                            .iter()
+                            .filter(|p| p.peer_type == crate::models::PeerType::Client && p.enabled)
+                            .count();
+                        let total_site_tunnels = iface_peers
+                            .iter()
+                            .filter(|p| p.peer_type == crate::models::PeerType::SiteToSite)
+                            .count();
+                        let active_site_tunnels = iface_peers
+                            .iter()
+                            .filter(|p| p.peer_type == crate::models::PeerType::SiteToSite && p.enabled)
+                            .count();
+
+                        overviews.push(crate::models::InterfaceOverview {
+                            interface: iface.clone(),
+                            total_clients,
+                            active_clients,
+                            total_site_tunnels,
+                            active_site_tunnels,
+                            total_bytes_rcvd: iface_peers.iter().map(|p| p.bytes_rcvd).sum(),
+                            total_bytes_sent: iface_peers.iter().map(|p| p.bytes_sent).sum(),
+                            total_rx_speed_bps: iface_peers.iter().map(|p| p.rx_speed_bps).sum(),
+                            total_tx_speed_bps: iface_peers.iter().map(|p| p.tx_speed_bps).sum(),
+                        });
+                    }
+
+                    // Broadcast live snapshot to any active SSE clients
+                    if events_tx.receiver_count() > 0 {
+                        let now_sec = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i64;
+                        let payload = serde_json::json!({
+                            "type": "telemetry",
+                            "timestamp": now_sec,
+                            "peers": &all_peers,
+                            "overviews": &overviews,
+                        });
+                        if let Ok(json_str) = serde_json::to_string(&payload) {
+                            let _ = events_tx.send(json_str);
+                        }
+                    }
+
+                    // 3. Every 60 seconds (30 ticks), record per-interface + aggregate bandwidth samples
                     sample_counter += 1;
                     if sample_counter >= 30 {
                         sample_counter = 0;
-                        if let Ok(peers) = store.get_peers() {
-                            let mut total_rx_bps = 0;
-                            let mut total_tx_bps = 0;
-                            let mut total_rx = 0;
-                            let mut total_tx = 0;
+                        let mut agg_rx_bps: u64 = 0;
+                        let mut agg_tx_bps: u64 = 0;
+                        let mut agg_rx: u64 = 0;
+                        let mut agg_tx: u64 = 0;
 
-                            for peer in peers {
-                                if let Some(stat) = live_stats.get(&peer.public_key) {
-                                    total_rx += stat.bytes_rcvd;
-                                    total_tx += stat.bytes_sent;
-                                    total_rx_bps += stat.rx_speed_bps;
-                                    total_tx_bps += stat.tx_speed_bps;
-                                }
-                            }
-                            let _ = store.save_bandwidth_sample(total_rx_bps, total_tx_bps, total_rx, total_tx);
+                        for ov in &overviews {
+                            agg_rx_bps = agg_rx_bps.saturating_add(ov.total_rx_speed_bps);
+                            agg_tx_bps = agg_tx_bps.saturating_add(ov.total_tx_speed_bps);
+                            agg_rx = agg_rx.saturating_add(ov.total_bytes_rcvd);
+                            agg_tx = agg_tx.saturating_add(ov.total_bytes_sent);
+                            let _ = store.save_bandwidth_sample(
+                                &ov.interface.id,
+                                ov.total_rx_speed_bps,
+                                ov.total_tx_speed_bps,
+                                ov.total_bytes_rcvd,
+                                ov.total_bytes_sent,
+                            );
                         }
+                        let _ = store.save_bandwidth_sample("all", agg_rx_bps, agg_tx_bps, agg_rx, agg_tx);
                     }
                 }
                 Err(err) => {
@@ -1247,7 +1434,7 @@ pub fn check_peer_transitions_and_notify(
 
     // Load persisted states from SQLite before acquiring in-memory mutexes to avoid lock nesting.
     let needs_db_init = {
-        let states_guard = PEER_ONLINE_STATES.lock().unwrap();
+        let states_guard = lock_or_recover(&PEER_ONLINE_STATES);
         states_guard.is_none()
     };
     let initial_persisted = if needs_db_init {
@@ -1261,13 +1448,13 @@ pub fn check_peer_transitions_and_notify(
     let mut webhook_alerts: Vec<(String, String)> = Vec::new();
 
     {
-        let mut states_guard = PEER_ONLINE_STATES.lock().unwrap();
+        let mut states_guard = lock_or_recover(&PEER_ONLINE_STATES);
         let states = states_guard.get_or_insert_with(|| initial_persisted.unwrap_or_default());
-        let mut streaks_guard = OFFLINE_STREAKS.lock().unwrap();
+        let mut streaks_guard = lock_or_recover(&OFFLINE_STREAKS);
         let streaks = streaks_guard.get_or_insert_with(HashMap::new);
 
         for peer in peers {
-            if !peer.enabled {
+            if !peer.enabled || peer.notifications_muted {
                 streaks.remove(&peer.public_key);
                 continue;
             }
@@ -1337,108 +1524,136 @@ pub fn check_peer_transitions_and_notify(
     }
 }
 
+async fn send_webhook_alert_async(
+    url_clone: String,
+    token_clone: Option<String>,
+    title_clone: String,
+    msg_clone: String,
+) {
+    let retry_delays_secs = [5u64, 15u64];
+
+    for attempt in 1..=3 {
+        let mut cmd = tokio::process::Command::new("curl");
+        cmd.args([
+            "-sS",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "15",
+            "-w",
+            "\n%{http_code}",
+            "-X",
+            "POST",
+        ]);
+
+        if let Some(ref tk) = token_clone {
+            let tk_trimmed = tk.trim();
+            if !tk_trimmed.is_empty() {
+                let auth_hdr = if tk_trimmed.starts_with("Bearer ") || tk_trimmed.starts_with("Basic ") {
+                    tk_trimmed.to_string()
+                } else if tk_trimmed.contains('=') || tk_trimmed.len() >= 16 {
+                    format!("Basic {}", tk_trimmed)
+                } else {
+                    format!("Bearer {}", tk_trimmed)
+                };
+                cmd.args(["-H", &format!("Authorization: {}", auth_hdr)]);
+            }
+        }
+
+        if url_clone.contains("ntfy") || url_clone.contains("/WireguardUI") {
+            cmd.args([
+                "-H", &format!("Title: {}", title_clone),
+                "-H", "Tags: wireguard,network",
+                "-d", &msg_clone,
+                &url_clone,
+            ]);
+        } else {
+            let payload = serde_json::json!({
+                "topic": "wireguard",
+                "title": title_clone,
+                "message": msg_clone,
+                "content": msg_clone,
+                "text": msg_clone,
+                "tags": ["wireguard", "network"]
+            });
+            cmd.args([
+                "-H", "Content-Type: application/json",
+                "-d", &payload.to_string(),
+                &url_clone,
+            ]);
+        }
+
+        match cmd.output().await {
+            Ok(out) => {
+                let stdout_str = String::from_utf8_lossy(&out.stdout);
+                let stderr_str = String::from_utf8_lossy(&out.stderr);
+                let http_code: u16 = stdout_str
+                    .trim_end()
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .parse()
+                    .unwrap_or(0);
+
+                if out.status.success() && (200..300).contains(&http_code) {
+                    tracing::info!("Webhook alert delivered (HTTP {}): {}", http_code, title_clone);
+                    break;
+                }
+
+                tracing::warn!(
+                    "Webhook alert attempt {}/3 failed for '{}' (exit={:?}, http={}, stderr='{}')",
+                    attempt,
+                    title_clone,
+                    out.status.code(),
+                    http_code,
+                    stderr_str.trim()
+                );
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Webhook alert attempt {}/3 failed to spawn curl for '{}': {}",
+                    attempt,
+                    title_clone,
+                    e
+                );
+            }
+        }
+
+        if attempt < 3 {
+            tokio::time::sleep(std::time::Duration::from_secs(retry_delays_secs[attempt - 1])).await;
+        }
+    }
+}
+
 pub fn send_webhook_alert(url: &str, token: Option<&str>, title: &str, message: &str) {
     let url_clone = url.to_string();
     let token_clone = token.map(|t| t.to_string()).or_else(|| std::env::var("WEBHOOK_TOKEN").ok());
     let title_clone = title.to_string();
     let msg_clone = message.to_string();
 
-    std::thread::spawn(move || {
-        let retry_delays_secs = [5u64, 15u64];
-
-        for attempt in 1..=3 {
-            let mut cmd = std::process::Command::new("curl");
-            cmd.args([
-                "-sS",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "15",
-                "-w",
-                "\n%{http_code}",
-                "-X",
-                "POST",
-            ]);
-
-            if let Some(ref tk) = token_clone {
-                let tk_trimmed = tk.trim();
-                if !tk_trimmed.is_empty() {
-                    let auth_hdr = if tk_trimmed.starts_with("Bearer ") || tk_trimmed.starts_with("Basic ") {
-                        tk_trimmed.to_string()
-                    } else if tk_trimmed.contains('=') || tk_trimmed.len() >= 16 {
-                        format!("Basic {}", tk_trimmed)
-                    } else {
-                        format!("Bearer {}", tk_trimmed)
-                    };
-                    cmd.args(["-H", &format!("Authorization: {}", auth_hdr)]);
-                }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(send_webhook_alert_async(
+            url_clone,
+            token_clone,
+            title_clone,
+            msg_clone,
+        ));
+    } else {
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build();
+            if let Ok(rt) = rt {
+                rt.block_on(send_webhook_alert_async(
+                    url_clone,
+                    token_clone,
+                    title_clone,
+                    msg_clone,
+                ));
             }
-
-            if url_clone.contains("ntfy") || url_clone.contains("/WireguardUI") {
-                cmd.args([
-                    "-H", &format!("Title: {}", title_clone),
-                    "-H", "Tags: wireguard,network",
-                    "-d", &msg_clone,
-                    &url_clone,
-                ]);
-            } else {
-                let payload = serde_json::json!({
-                    "topic": "wireguard",
-                    "title": title_clone,
-                    "message": msg_clone,
-                    "content": msg_clone,
-                    "text": msg_clone,
-                    "tags": ["wireguard", "network"]
-                });
-                cmd.args([
-                    "-H", "Content-Type: application/json",
-                    "-d", &payload.to_string(),
-                    &url_clone,
-                ]);
-            }
-
-            match cmd.output() {
-                Ok(out) => {
-                    let stdout_str = String::from_utf8_lossy(&out.stdout);
-                    let stderr_str = String::from_utf8_lossy(&out.stderr);
-                    let http_code: u16 = stdout_str
-                        .trim_end()
-                        .rsplit('\n')
-                        .next()
-                        .unwrap_or("")
-                        .trim()
-                        .parse()
-                        .unwrap_or(0);
-
-                    if out.status.success() && (200..300).contains(&http_code) {
-                        tracing::info!("Webhook alert delivered (HTTP {}): {}", http_code, title_clone);
-                        break;
-                    }
-
-                    tracing::warn!(
-                        "Webhook alert attempt {}/3 failed for '{}' (exit={:?}, http={}, stderr='{}')",
-                        attempt,
-                        title_clone,
-                        out.status.code(),
-                        http_code,
-                        stderr_str.trim()
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "Webhook alert attempt {}/3 failed to spawn curl for '{}': {}",
-                        attempt,
-                        title_clone,
-                        e
-                    );
-                }
-            }
-
-            if attempt < 3 {
-                std::thread::sleep(std::time::Duration::from_secs(retry_delays_secs[attempt - 1]));
-            }
-        }
-    });
+        });
+    }
 }
 
 pub fn start_iperf3_daemon() {
@@ -1456,12 +1671,18 @@ pub fn start_iperf3_daemon() {
     });
 }
 
-async fn collect_iperf_diagnostics(clean_ip: &str, port: u16, executed_cmd: &str) -> crate::models::IperfTestDiagnostics {
+async fn collect_iperf_diagnostics(
+    clean_ip: &str,
+    port: u16,
+    executed_cmd: &str,
+    iface_id: &str,
+) -> crate::models::IperfTestDiagnostics {
+    let safe_iface = crate::validation::validate_interface_id(iface_id).unwrap_or_else(|_| "wg0".to_string());
     let (route_out, ping_out, port_out, hub_ip_out) = if is_ssh_sync_enabled() {
         let target = get_ssh_target();
         let diag_script = format!(
-            "ip route get {0} 2>&1; echo '===DIAG_SPLIT==='; ping -c 1 -W 2 {0} 2>&1; echo '===DIAG_SPLIT==='; nc -zv -w 2 {0} {1} 2>&1 || true; echo '===DIAG_SPLIT==='; ip -4 addr show dev wg0 | grep inet | awk '{{print $2}}' | head -n1 || true",
-            clean_ip, port
+            "ip route get {0} 2>&1; echo '===DIAG_SPLIT==='; ping -c 1 -W 2 {0} 2>&1; echo '===DIAG_SPLIT==='; nc -zv -w 2 {0} {1} 2>&1 || true; echo '===DIAG_SPLIT==='; ip -4 addr show dev {2} | grep inet | awk '{{print $2}}' | head -n1 || true",
+            clean_ip, port, safe_iface
         );
         let out = tokio::process::Command::new("ssh")
             .args(ssh_cmd_args(&target, &diag_script))
@@ -1484,7 +1705,7 @@ async fn collect_iperf_diagnostics(clean_ip: &str, port: u16, executed_cmd: &str
         let r = std::process::Command::new("ip").args(["route", "get", clean_ip]).output().ok();
         let p = std::process::Command::new("ping").args(["-c", "1", "-W", "2", clean_ip]).output().ok();
         let pt = std::process::Command::new("nc").args(["-zv", "-w", "2", clean_ip, &port.to_string()]).output().ok();
-        let h = std::process::Command::new("ip").args(["-4", "addr", "show", "dev", "wg0"]).output().ok();
+        let h = std::process::Command::new("ip").args(["-4", "addr", "show", "dev", &safe_iface]).output().ok();
         (
             r.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default(),
             p.map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default(),
@@ -1513,13 +1734,13 @@ async fn collect_iperf_diagnostics(clean_ip: &str, port: u16, executed_cmd: &str
 
     let (recommendation, remote_fix_command) = if !ping_reachable {
         (
-            Some(format!("Tunnel IP {} is unreachable via ICMP Ping. The remote peer may be offline, WireGuard tunnel handshake is missing, or interface wg0 is down.", clean_ip)),
-            Some("(command -v wg >/dev/null || sudo apt-get install -y wireguard) && sudo wg-quick up wg0".to_string())
+            Some(format!("Tunnel IP {} is unreachable via ICMP Ping. The remote peer may be offline, WireGuard tunnel handshake is missing, or interface {} is down.", clean_ip, safe_iface)),
+            Some(format!("(command -v wg >/dev/null || sudo apt-get install -y wireguard) && sudo wg-quick up {}", safe_iface))
         )
     } else if !tcp_port_open {
         (
             Some(format!("WireGuard tunnel to {} is ONLINE (Ping: {:.1} ms), but no iperf3 server daemon is responding on port {}. Run the fix command below on the remote router to start iperf3.", clean_ip, ping_rtt_ms.unwrap_or(0.0), port)),
-            Some(format!("(command -v iperf3 >/dev/null || sudo apt-get update && sudo apt-get install -y iperf3 || sudo apk add iperf3 || sudo yum install -y iperf3) && sudo iperf3 -s -D -p {}", port))
+            Some(format!("(command -v iperf3 >/dev/null || sudo apt-get update && sudo apt-get install -y iperf3 || sudo apk add iperf3 || sudo yum install -y iperf3) && sudo iperf3 -s -p {}", port))
         )
     } else {
         (
@@ -1546,15 +1767,55 @@ pub async fn run_iperf3_client(
     duration: u32,
     reverse: bool,
     parallel: u32,
+    iface_id: &str,
 ) -> crate::models::IperfTestResult {
-    let clean_ip = target_ip.split('/').next().unwrap_or(target_ip).trim();
+    run_iperf3_client_with_mss(target_ip, port, duration, reverse, parallel, iface_id, None).await
+}
+
+pub async fn run_iperf3_client_with_mss(
+    target_ip: &str,
+    port: u16,
+    duration: u32,
+    reverse: bool,
+    parallel: u32,
+    iface_id: &str,
+    mss: Option<u16>,
+) -> crate::models::IperfTestResult {
+    let raw_clean_ip = target_ip.split('/').next().unwrap_or(target_ip).trim();
+    let clean_ip = match crate::validation::validate_ip_or_host(raw_clean_ip) {
+        Ok(valid) => valid,
+        Err(err_msg) => {
+            return crate::models::IperfTestResult {
+                success: false,
+                target_ip: raw_clean_ip.to_string(),
+                port,
+                duration_seconds: duration as f64,
+                reverse,
+                bits_per_second: 0.0,
+                formatted_speed: "0 bps".to_string(),
+                bytes_transferred: 0,
+                retransmits: None,
+                rtt_ms: None,
+                raw_summary: None,
+                error: Some(format!("Invalid target IP/host: {}", err_msg)),
+                diagnostics: None,
+            };
+        }
+    };
+    let clean_ip = clean_ip.as_str();
     let port_str = port.to_string();
     let duration_str = duration.max(1).min(60).to_string();
     let parallel_str = parallel.max(1).min(16).to_string();
+    let mss_str = mss.map(|m| m.to_string());
 
     let full_cmd_str = format!(
-        "iperf3 -c {} -p {} -t {} -P {}{} -J",
-        clean_ip, port, duration, parallel, if reverse { " -R" } else { "" }
+        "iperf3 -c {} -p {} -t {} -P {}{}{} -J",
+        clean_ip,
+        port,
+        duration,
+        parallel,
+        if reverse { " -R" } else { "" },
+        mss.map(|m| format!(" -M {}", m)).unwrap_or_default()
     );
 
     let mut args = vec![
@@ -1567,6 +1828,10 @@ pub async fn run_iperf3_client(
 
     if reverse {
         args.push("-R");
+    }
+    if let Some(ref m) = mss_str {
+        args.push("-M");
+        args.push(m.as_str());
     }
 
     let cmd_output = if is_ssh_sync_enabled() {
@@ -1595,7 +1860,7 @@ pub async fn run_iperf3_client(
 
             if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&stdout) {
                 if let Some(err_str) = json_val.get("error").and_then(|e| e.as_str()) {
-                    let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str).await;
+                    let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str, iface_id).await;
                     return crate::models::IperfTestResult {
                         success: false,
                         target_ip: clean_ip.to_string(),
@@ -1670,7 +1935,7 @@ pub async fn run_iperf3_client(
                     "Connection refused or remote host does not have iperf3 server listening on port 5201".to_string()
                 };
 
-                let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str).await;
+                let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str, iface_id).await;
 
                 crate::models::IperfTestResult {
                     success: false,
@@ -1690,7 +1955,7 @@ pub async fn run_iperf3_client(
             }
         }
         Ok(Err(e)) => {
-            let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str).await;
+            let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str, iface_id).await;
             crate::models::IperfTestResult {
                 success: false,
                 target_ip: clean_ip.to_string(),
@@ -1708,7 +1973,7 @@ pub async fn run_iperf3_client(
             }
         }
         Err(_) => {
-            let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str).await;
+            let diags = collect_iperf_diagnostics(clean_ip, port, &full_cmd_str, iface_id).await;
             crate::models::IperfTestResult {
                 success: false,
                 target_ip: clean_ip.to_string(),
@@ -1728,9 +1993,786 @@ pub async fn run_iperf3_client(
     }
 }
 
+pub fn compute_config_drift_from_stats(
+    interfaces: &[crate::models::WgInterface],
+    peers: &[crate::models::WgPeer],
+    live_stats: Option<&HashMap<String, LivePeerStat>>,
+) -> crate::models::DriftReport {
+    let Some(live_map) = live_stats else {
+        return crate::models::DriftReport {
+            telemetry_ready: false,
+            in_sync: true,
+            interfaces: Vec::new(),
+        };
+    };
+
+    let mut report_ifaces = Vec::with_capacity(interfaces.len());
+    let mut all_in_sync = true;
+
+    for iface in interfaces {
+        let iface_peers: Vec<&crate::models::WgPeer> = peers
+            .iter()
+            .filter(|p| p.interface_id == iface.id)
+            .collect();
+
+        let kernel_for_iface: HashMap<&str, &LivePeerStat> = live_map
+            .iter()
+            .filter(|(_, stat)| stat.interface_id == iface.id)
+            .map(|(pk, stat)| (pk.as_str(), stat))
+            .collect();
+
+        let mut missing_in_kernel = Vec::new();
+        for peer in &iface_peers {
+            if peer.enabled && !kernel_for_iface.contains_key(peer.public_key.as_str()) {
+                missing_in_kernel.push(crate::models::DriftPeerInfo {
+                    name: Some(peer.name.clone()),
+                    public_key: peer.public_key.clone(),
+                });
+            }
+        }
+
+        let mut unmanaged_in_kernel = Vec::new();
+        for pk in kernel_for_iface.keys() {
+            let db_peer = iface_peers.iter().find(|p| p.public_key == *pk);
+            match db_peer {
+                Some(p) if !p.enabled => {
+                    unmanaged_in_kernel.push(crate::models::DriftPeerInfo {
+                        name: Some(format!("{} (disabled in DB)", p.name)),
+                        public_key: (*pk).to_string(),
+                    });
+                }
+                None => {
+                    unmanaged_in_kernel.push(crate::models::DriftPeerInfo {
+                        name: None,
+                        public_key: (*pk).to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let iface_in_sync = missing_in_kernel.is_empty() && unmanaged_in_kernel.is_empty();
+        if !iface_in_sync {
+            all_in_sync = false;
+        }
+
+        report_ifaces.push(crate::models::InterfaceDriftReport {
+            interface_id: iface.id.clone(),
+            in_sync: iface_in_sync,
+            missing_in_kernel,
+            unmanaged_in_kernel,
+        });
+    }
+
+    crate::models::DriftReport {
+        telemetry_ready: true,
+        in_sync: all_in_sync,
+        interfaces: report_ifaces,
+    }
+}
+
+pub fn compute_config_drift(store: &crate::store::DbStore) -> crate::models::DriftReport {
+    let live_opt = {
+        let guard = lock_or_recover(&LIVE_STATS_CACHE);
+        guard.clone()
+    };
+    let interfaces = store.get_interfaces().unwrap_or_default();
+    let peers = store.get_peers().unwrap_or_default();
+    compute_config_drift_from_stats(&interfaces, &peers, live_opt.as_ref())
+}
+
+fn escape_prom_label(val: &str) -> String {
+    val.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+pub fn render_prometheus_metrics_from_data(
+    interfaces: &[crate::models::WgInterface],
+    peers: &[crate::models::WgPeer],
+    live_stats: &HashMap<String, LivePeerStat>,
+    now_sec: i64,
+) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(4096);
+
+    let _ = writeln!(out, "# HELP wireguard_interface_info Configured WireGuard interface metadata.");
+    let _ = writeln!(out, "# TYPE wireguard_interface_info gauge");
+    for iface in interfaces {
+        let _ = writeln!(
+            out,
+            "wireguard_interface_info{{interface=\"{}\",port=\"{}\"}} {}",
+            escape_prom_label(&iface.id),
+            iface.listen_port,
+            if iface.enabled { 1 } else { 0 }
+        );
+    }
+
+    let _ = writeln!(out, "# HELP wireguard_interface_peers_total Total configured peers per interface.");
+    let _ = writeln!(out, "# TYPE wireguard_interface_peers_total gauge");
+    for iface in interfaces {
+        let count = peers.iter().filter(|p| p.interface_id == iface.id).count();
+        let _ = writeln!(
+            out,
+            "wireguard_interface_peers_total{{interface=\"{}\"}} {}",
+            escape_prom_label(&iface.id),
+            count
+        );
+    }
+
+    let _ = writeln!(out, "# HELP wireguard_peer_enabled Whether peer is enabled in database (1=enabled, 0=disabled).");
+    let _ = writeln!(out, "# TYPE wireguard_peer_enabled gauge");
+    let _ = writeln!(out, "# HELP wireguard_peer_online Whether peer has an active handshake (<180s).");
+    let _ = writeln!(out, "# TYPE wireguard_peer_online gauge");
+    let _ = writeln!(out, "# HELP wireguard_peer_last_handshake_seconds Unix timestamp of latest WireGuard handshake.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_last_handshake_seconds gauge");
+    let _ = writeln!(out, "# HELP wireguard_peer_receive_bytes_total Total received bytes from peer.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_receive_bytes_total counter");
+    let _ = writeln!(out, "# HELP wireguard_peer_transmit_bytes_total Total transmitted bytes to peer.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_transmit_bytes_total counter");
+    let _ = writeln!(out, "# HELP wireguard_peer_receive_bytes_per_second Current inbound rate in bytes/sec.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_receive_bytes_per_second gauge");
+    let _ = writeln!(out, "# HELP wireguard_peer_transmit_bytes_per_second Current outbound rate in bytes/sec.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_transmit_bytes_per_second gauge");
+    let _ = writeln!(out, "# HELP wireguard_peer_ping_latency_ms Latest measured ICMP RTT in milliseconds.");
+    let _ = writeln!(out, "# TYPE wireguard_peer_ping_latency_ms gauge");
+
+    for peer in peers {
+        let stat = live_stats.get(&peer.public_key);
+        let iface_lbl = escape_prom_label(&peer.interface_id);
+        let peer_lbl = escape_prom_label(&peer.name);
+        let pk_lbl = escape_prom_label(&peer.public_key);
+        let type_lbl = escape_prom_label(&peer.peer_type.to_string());
+        let labels = format!(
+            "interface=\"{}\",peer=\"{}\",public_key=\"{}\",type=\"{}\"",
+            iface_lbl, peer_lbl, pk_lbl, type_lbl
+        );
+
+        let hs = stat.and_then(|s| s.last_handshake).or(peer.last_handshake).unwrap_or(0);
+        let is_online = peer.enabled && hs > 0 && (now_sec - hs) < HANDSHAKE_ONLINE_TTL_SECS;
+        let rx_bytes = stat.map(|s| s.bytes_rcvd).unwrap_or(peer.bytes_rcvd);
+        let tx_bytes = stat.map(|s| s.bytes_sent).unwrap_or(peer.bytes_sent);
+        let rx_bps = stat.map(|s| s.rx_speed_bps).unwrap_or(peer.rx_speed_bps);
+        let tx_bps = stat.map(|s| s.tx_speed_bps).unwrap_or(peer.tx_speed_bps);
+
+        let _ = writeln!(out, "wireguard_peer_enabled{{{}}} {}", labels, if peer.enabled { 1 } else { 0 });
+        let _ = writeln!(out, "wireguard_peer_online{{{}}} {}", labels, if is_online { 1 } else { 0 });
+        let _ = writeln!(out, "wireguard_peer_last_handshake_seconds{{{}}} {}", labels, hs);
+        let _ = writeln!(out, "wireguard_peer_receive_bytes_total{{{}}} {}", labels, rx_bytes);
+        let _ = writeln!(out, "wireguard_peer_transmit_bytes_total{{{}}} {}", labels, tx_bytes);
+        let _ = writeln!(out, "wireguard_peer_receive_bytes_per_second{{{}}} {}", labels, rx_bps);
+        let _ = writeln!(out, "wireguard_peer_transmit_bytes_per_second{{{}}} {}", labels, tx_bps);
+        if let Some(ms) = stat.and_then(|s| s.ping_latency_ms).or(peer.ping_latency_ms) {
+            let _ = writeln!(out, "wireguard_peer_ping_latency_ms{{{}}} {}", labels, ms);
+        }
+    }
+
+    out
+}
+
+pub fn render_prometheus_metrics(store: &crate::store::DbStore) -> String {
+    let live_stats = {
+        let guard = lock_or_recover(&LIVE_STATS_CACHE);
+        guard.clone().unwrap_or_default()
+    };
+    let interfaces = store.get_interfaces().unwrap_or_default();
+    let peers = store.get_peers().unwrap_or_default();
+    let now_sec = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    render_prometheus_metrics_from_data(&interfaces, &peers, &live_stats, now_sec)
+}
+
+static PORT_TEST_RESULTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, crate::models::PortTestStatus>>,
+> = std::sync::OnceLock::new();
+
+fn port_test_store(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, crate::models::PortTestStatus>> {
+    PORT_TEST_RESULTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub fn extract_source_ip_from_tcpdump_line(line: &str) -> Option<String> {
+    // Example: "12:27:29.843356 enp0s6 In  IP 139.185.47.188.41997 > 192.168.1.101.51840: UDP, length 19"
+    let (_, after_ip) = line.split_once(" IP ")?;
+    let src_with_port = after_ip.split_whitespace().next()?;
+    let (ip_part, _) = src_with_port.rsplit_once('.')?;
+    if ip_part.parse::<std::net::IpAddr>().is_ok() {
+        Some(ip_part.to_string())
+    } else {
+        None
+    }
+}
+
+pub fn detect_public_ip_for_port_test() -> Option<String> {
+    let script = "curl -s --connect-timeout 3 https://api.ipify.org || curl -s --connect-timeout 3 https://ifconfig.me";
+    let output = if is_ssh_sync_enabled() {
+        Command::new("ssh")
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                &get_ssh_target(),
+                script,
+            ])
+            .output()
+            .ok()?
+    } else {
+        Command::new("sh").args(["-c", script]).output().ok()?
+    };
+    if !output.status.success() {
+        return None;
+    }
+    let ip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if ip.parse::<std::net::IpAddr>().is_ok() {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
+static HUB_PUBLIC_IP_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<Option<(std::time::Instant, String)>>,
+> = std::sync::OnceLock::new();
+
+pub fn get_cached_hub_public_ip(force_refresh: bool) -> Option<String> {
+    let cache = HUB_PUBLIC_IP_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if !force_refresh {
+        let guard = lock_or_recover(cache);
+        if let Some((ts, ref ip)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(300) {
+                return Some(ip.clone());
+            }
+        }
+    }
+    let fresh = detect_public_ip_for_port_test()?;
+    let mut guard = lock_or_recover(cache);
+    *guard = Some((std::time::Instant::now(), fresh.clone()));
+    Some(fresh)
+}
+
+pub fn restart_wireguard_service(interface_id: &str) -> Result<String, String> {
+    let safe_id = crate::validation::validate_interface_id(interface_id)?;
+    let cmd = format!("systemctl restart wg-quick@{}", safe_id);
+    let output = if is_ssh_sync_enabled() {
+        Command::new("ssh")
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=10",
+                &get_ssh_target(),
+                &cmd,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to execute SSH restart: {}", e))?
+    } else {
+        Command::new("sh")
+            .args(["-c", &cmd])
+            .output()
+            .map_err(|e| format!("Failed to execute local restart: {}", e))?
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(if msg.is_empty() {
+            format!("{} exited with non-zero status", cmd)
+        } else {
+            msg
+        });
+    }
+    Ok(format!("Restarted wg-quick@{}", safe_id))
+}
+
+fn run_tcpdump_probe_listener(port: u16, magic: &str, timeout_secs: u64) -> Result<Option<String>, String> {
+    use std::io::{BufRead, BufReader};
+
+    let tcpdump_cmd = format!(
+        "timeout {} tcpdump -l -nn -A -i any 'udp dst port {}' 2>/dev/null || true",
+        timeout_secs, port
+    );
+    let mut child = if is_ssh_sync_enabled() {
+        Command::new("ssh")
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                &get_ssh_target(),
+                &tcpdump_cmd,
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to start SSH tcpdump: {}", e))?
+    } else {
+        Command::new("sh")
+            .args(["-c", &tcpdump_cmd])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Failed to start tcpdump: {}", e))?
+    };
+
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture tcpdump stdout".to_string())?;
+    let reader = BufReader::new(stdout);
+    let mut last_src_ip: Option<String> = None;
+    let mut matched_src: Option<String> = None;
+
+    for line in reader.lines().map_while(Result::ok) {
+        if line.contains(" IP ") && line.contains(" > ") {
+            if let Some(ip) = extract_source_ip_from_tcpdump_line(&line) {
+                last_src_ip = Some(ip);
+            }
+        }
+        if line.contains(magic) {
+            matched_src = Some(last_src_ip.unwrap_or_else(|| "unknown".to_string()));
+            break;
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(matched_src)
+}
+
+pub fn get_inbound_port_test(test_id: &str) -> Option<crate::models::PortTestStatus> {
+    let guard = lock_or_recover(port_test_store());
+    guard.get(test_id).cloned()
+}
+
+pub fn start_inbound_port_test(
+    interface_id: &str,
+    port: u16,
+    target_host: String,
+    probe_ssh_host: Option<String>,
+) -> crate::models::PortTestStatus {
+    let mut raw_nonce = [0u8; 4];
+    safe_fill_random_bytes(&mut raw_nonce);
+    let nonce: String = raw_nonce.iter().map(|b| format!("{:02x}", b)).collect();
+    let test_id = format!("pt-{}", nonce);
+    let magic = format!("WGUI_PROBE_{}", nonce);
+
+    let manual_cmd = format!(
+        "python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b\"{}\",(\"{}\",{}))'",
+        magic, target_host, port
+    );
+
+    if let Some(ssh_target) = probe_ssh_host {
+        let timeout_secs = 8;
+        let magic_listener = magic.clone();
+        let listener_handle =
+            std::thread::spawn(move || run_tcpdump_probe_listener(port, &magic_listener, timeout_secs));
+
+        // Give tcpdump a moment to attach before firing the remote UDP probe
+        std::thread::sleep(std::time::Duration::from_millis(800));
+
+        let remote_send_cmd = format!(
+            "command -v python3 >/dev/null 2>&1 && {} || bash -c 'printf %s \"{}\" > /dev/udp/{}/{}'",
+            manual_cmd, magic, target_host, port
+        );
+        let send_res = Command::new("ssh")
+            .args([
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "BatchMode=yes",
+                "-o",
+                "ConnectTimeout=5",
+                &ssh_target,
+                &remote_send_cmd,
+            ])
+            .output();
+
+        let listener_res = listener_handle
+            .join()
+            .unwrap_or_else(|_| Err("Port listener thread panicked".to_string()));
+
+        let status = match (send_res, listener_res) {
+            (Err(e), _) => crate::models::PortTestStatus {
+                test_id,
+                interface_id: interface_id.to_string(),
+                port,
+                target_host,
+                mode: "auto_ssh".to_string(),
+                status: "error".to_string(),
+                reachable: false,
+                source_ip: None,
+                manual_cmd,
+                detail: format!("Failed to SSH to probe host {}: {}", ssh_target, e),
+                timeout_secs,
+            },
+            (Ok(out), _) if !out.status.success() => {
+                let err_txt = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                crate::models::PortTestStatus {
+                    test_id,
+                    interface_id: interface_id.to_string(),
+                    port,
+                    target_host,
+                    mode: "auto_ssh".to_string(),
+                    status: "error".to_string(),
+                    reachable: false,
+                    source_ip: None,
+                    manual_cmd,
+                    detail: format!(
+                        "Remote probe SSH ({}) failed: {}",
+                        ssh_target,
+                        if err_txt.is_empty() { "exit non-zero".to_string() } else { err_txt }
+                    ),
+                    timeout_secs,
+                }
+            }
+            (Ok(_), Err(e)) => crate::models::PortTestStatus {
+                test_id,
+                interface_id: interface_id.to_string(),
+                port,
+                target_host,
+                mode: "auto_ssh".to_string(),
+                status: "error".to_string(),
+                reachable: false,
+                source_ip: None,
+                manual_cmd,
+                detail: e,
+                timeout_secs,
+            },
+            (Ok(_), Ok(Some(src_ip))) => crate::models::PortTestStatus {
+                test_id,
+                interface_id: interface_id.to_string(),
+                port,
+                target_host,
+                mode: "auto_ssh".to_string(),
+                status: "reachable".to_string(),
+                reachable: true,
+                source_ip: Some(src_ip.clone()),
+                manual_cmd,
+                detail: format!(
+                    "Inbound UDP port {} is open and reachable (probe received from {})",
+                    port, src_ip
+                ),
+                timeout_secs,
+            },
+            (Ok(_), Ok(None)) => crate::models::PortTestStatus {
+                test_id,
+                interface_id: interface_id.to_string(),
+                port,
+                target_host,
+                mode: "auto_ssh".to_string(),
+                status: "blocked".to_string(),
+                reachable: false,
+                source_ip: None,
+                manual_cmd,
+                detail: format!(
+                    "0 probe packets arrived on UDP port {} from {} (likely ISP block or missing router port-forward)",
+                    port, ssh_target
+                ),
+                timeout_secs,
+            },
+        };
+        return status;
+    }
+
+    // Manual mode: start 15s background listener and return command immediately
+    let timeout_secs = 15;
+    let initial = crate::models::PortTestStatus {
+        test_id: test_id.clone(),
+        interface_id: interface_id.to_string(),
+        port,
+        target_host: target_host.clone(),
+        mode: "manual".to_string(),
+        status: "listening".to_string(),
+        reachable: false,
+        source_ip: None,
+        manual_cmd: manual_cmd.clone(),
+        detail: format!("Listening for probe packet on UDP port {} for {}s...", port, timeout_secs),
+        timeout_secs,
+    };
+
+    {
+        let mut guard = lock_or_recover(port_test_store());
+        if guard.len() > 32 {
+            guard.clear();
+        }
+        guard.insert(test_id.clone(), initial.clone());
+    }
+
+    let tid = test_id.clone();
+    std::thread::spawn(move || {
+        let res = run_tcpdump_probe_listener(port, &magic, timeout_secs);
+        let mut guard = lock_or_recover(port_test_store());
+        if let Some(entry) = guard.get_mut(&tid) {
+            match res {
+                Ok(Some(src_ip)) => {
+                    entry.status = "reachable".to_string();
+                    entry.reachable = true;
+                    entry.source_ip = Some(src_ip.clone());
+                    entry.detail = format!(
+                        "Inbound UDP port {} is open and reachable (probe received from {})",
+                        port, src_ip
+                    );
+                }
+                Ok(None) => {
+                    entry.status = "blocked".to_string();
+                    entry.reachable = false;
+                    entry.detail = format!(
+                        "Timed out after {}s with 0 probe packets on UDP port {} (likely ISP block or missing port-forward)",
+                        timeout_secs, port
+                    );
+                }
+                Err(e) => {
+                    entry.status = "error".to_string();
+                    entry.reachable = false;
+                    entry.detail = e;
+                }
+            }
+        }
+    });
+
+    initial
+}
+
+pub fn build_mtu_candidates(pmtu_ceiling: Option<u16>) -> Vec<u16> {
+    let mut candidates = Vec::new();
+    match pmtu_ceiling {
+        Some(raw_cap) => {
+            let cap = raw_cap.clamp(1280, 1460);
+            candidates.push(cap);
+            for std_mtu in [1420u16, 1400, 1380, 1360, 1280] {
+                if std_mtu <= cap && !candidates.contains(&std_mtu) {
+                    candidates.push(std_mtu);
+                }
+            }
+            candidates.truncate(5);
+        }
+        None => {
+            candidates.extend_from_slice(&[1420, 1380, 1360, 1280]);
+        }
+    }
+    candidates
+}
+
+pub async fn discover_pmtu_ceiling(target_ip: &str) -> Option<u16> {
+    let raw_clean_ip = target_ip.split('/').next().unwrap_or(target_ip).trim();
+    let clean_ip = crate::validation::validate_ip_or_host(raw_clean_ip).ok()?;
+    let script = format!(
+        "lo=1252; hi=1472; best=0; \
+         if ! ping -c 1 -W 1 {ip} >/dev/null 2>&1; then exit 0; fi; \
+         while [ $lo -le $hi ]; do \
+           mid=$(( (lo + hi) / 2 )); \
+           if ping -M do -c 1 -W 1 -s $mid {ip} >/dev/null 2>&1; then \
+             best=$mid; lo=$((mid + 1)); \
+           else \
+             hi=$((mid - 1)); \
+           fi; \
+         done; \
+         if [ $best -gt 0 ]; then echo $((best + 28)); fi",
+        ip = clean_ip
+    );
+
+    let out = if is_ssh_sync_enabled() {
+        let target = get_ssh_target();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            tokio::process::Command::new("ssh")
+                .args(ssh_cmd_args(&target, &script))
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?
+    } else {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            tokio::process::Command::new("sh")
+                .args(["-c", &script])
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?
+    };
+
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    text.parse::<u16>().ok()
+}
+
+pub async fn optimize_mtu_for_peer(
+    target_ip: &str,
+    port: u16,
+    duration: u32,
+    reverse: bool,
+    iface_id: &str,
+) -> crate::models::MtuOptimizeResult {
+    let clean_ip = target_ip.split('/').next().unwrap_or(target_ip).trim().to_string();
+    let dur = duration.clamp(1, 10);
+    let pmtu_ceiling = discover_pmtu_ceiling(&clean_ip).await;
+    let candidates = build_mtu_candidates(pmtu_ceiling);
+
+    let mut results = Vec::new();
+    let mut first_diag: Option<crate::models::IperfTestDiagnostics> = None;
+
+    for (idx, mtu) in candidates.iter().enumerate() {
+        let mss = mtu.saturating_sub(40).max(536);
+        let res = run_iperf3_client_with_mss(&clean_ip, port, dur, reverse, 1, iface_id, Some(mss)).await;
+        let success = res.success && res.bits_per_second > 0.0;
+        if idx == 0 && !res.success {
+            first_diag = res.diagnostics.clone();
+        }
+        results.push(crate::models::MtuSweepEntry {
+            mtu: *mtu,
+            mss,
+            success,
+            bits_per_second: res.bits_per_second,
+            formatted_speed: res.formatted_speed,
+            retransmits: res.retransmits,
+            error: res.error.clone(),
+        });
+
+        // If iperf3 server is unreachable on the first candidate, stop immediately rather than waiting 4 more times.
+        if idx == 0 && !res.success {
+            break;
+        }
+    }
+
+    let iperf_available = results.iter().any(|r| r.success);
+    if iperf_available {
+        let best = results
+            .iter()
+            .filter(|r| r.success)
+            .max_by(|a, b| {
+                a.bits_per_second
+                    .partial_cmp(&b.bits_per_second)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.retransmits.unwrap_or(0).cmp(&a.retransmits.unwrap_or(0)))
+                    .then_with(|| a.mtu.cmp(&b.mtu))
+            })
+            .unwrap();
+
+        let pmtu_note = pmtu_ceiling
+            .map(|c| format!("PMTU ceiling is {}. ", c))
+            .unwrap_or_default();
+        let reason = format!(
+            "{}MTU {} (MSS {}) achieved the highest throughput at {}{}.",
+            pmtu_note,
+            best.mtu,
+            best.mss,
+            best.formatted_speed,
+            best.retransmits
+                .map(|r| format!(" ({} retransmits)", r))
+                .unwrap_or_default()
+        );
+
+        crate::models::MtuOptimizeResult {
+            success: true,
+            interface_id: iface_id.to_string(),
+            target_ip: clean_ip,
+            pmtu_ceiling,
+            recommended_mtu: best.mtu,
+            reason,
+            results,
+            iperf_available: true,
+            diagnostics: None,
+        }
+    } else {
+        let fallback_mtu = pmtu_ceiling.map(|c| c.clamp(1280, 1420)).unwrap_or(1420);
+        let reason = match pmtu_ceiling {
+            Some(c) => format!(
+                "iperf3 server unreachable on port {} — PMTU discovery measured max unfragmented MTU = {} (recommended: {}). Start iperf3 -s -D on the peer for speed-based ranking.",
+                port, c, fallback_mtu
+            ),
+            None => format!(
+                "iperf3 server unreachable on port {} and ICMP echo did not respond — keeping standard WireGuard MTU 1420.",
+                port
+            ),
+        };
+        crate::models::MtuOptimizeResult {
+            success: false,
+            interface_id: iface_id.to_string(),
+            target_ip: clean_ip,
+            pmtu_ceiling,
+            recommended_mtu: fallback_mtu,
+            reason,
+            results,
+            iperf_available: false,
+            diagnostics: first_diag,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{evaluate_peer_transition, PeerAlertEvent, OFFLINE_CONFIRM_POLLS};
+    use super::{
+        compute_config_drift_from_stats, evaluate_peer_transition, render_prometheus_metrics_from_data,
+        LivePeerStat, PeerAlertEvent, OFFLINE_CONFIRM_POLLS,
+    };
+    use crate::models::{PeerType, WgInterface, WgPeer};
+    use std::collections::HashMap;
+
+    fn test_iface(id: &str) -> WgInterface {
+        WgInterface {
+            id: id.to_string(),
+            name: id.to_string(),
+            private_key: "priv".to_string(),
+            public_key: "pub".to_string(),
+            listen_port: 51820,
+            address_pool: "10.8.0.1/24".to_string(),
+            dns: "1.1.1.1".to_string(),
+            post_up: String::new(),
+            post_down: String::new(),
+            webhook_url: None,
+            webhook_token: None,
+            has_webhook_token: false,
+            gateway_endpoint: None,
+            hub_subnets: None,
+            mtu: Some(1420),
+            mss_clamping: true,
+            address_pool_v6: None,
+            dns_v6: None,
+            enabled: true,
+            created_at: 0,
+        }
+    }
+
+    fn test_peer(id: &str, iface: &str, name: &str, pk: &str, enabled: bool) -> WgPeer {
+        WgPeer {
+            id: id.to_string(),
+            interface_id: iface.to_string(),
+            name: name.to_string(),
+            peer_type: PeerType::Client,
+            public_key: pk.to_string(),
+            private_key: None,
+            preshared_key: None,
+            has_preshared_key: false,
+            notifications_muted: false,
+            allowed_ips: "10.8.0.2/32".to_string(),
+            endpoint: None,
+            persistent_keepalive: 25,
+            enabled,
+            notes: None,
+            created_at: 0,
+            last_handshake: None,
+            bytes_rcvd: 0,
+            bytes_sent: 0,
+            rx_speed_bps: 0,
+            tx_speed_bps: 0,
+            ping_latency_ms: None,
+        }
+    }
 
     #[test]
     fn initializes_without_alerting() {
@@ -1801,5 +2843,119 @@ mod tests {
             PeerAlertEvent::CameOnline
         );
         assert_eq!(streak, 0);
+    }
+
+    #[test]
+    fn config_drift_detects_missing_and_unmanaged_peers() {
+        let ifaces = vec![test_iface("wg0")];
+        let peers = vec![
+            test_peer("p1", "wg0", "SyncedPeer", "pk1", true),
+            test_peer("p2", "wg0", "MissingPeer", "pk2", true),
+        ];
+        let mut live = HashMap::new();
+        live.insert(
+            "pk1".to_string(),
+            LivePeerStat {
+                interface_id: "wg0".to_string(),
+                public_key: "pk1".to_string(),
+                endpoint: None,
+                last_handshake: Some(1000),
+                bytes_rcvd: 10,
+                bytes_sent: 20,
+                rx_speed_bps: 1,
+                tx_speed_bps: 2,
+                ping_latency_ms: Some(5),
+            },
+        );
+        live.insert(
+            "pk_rogue".to_string(),
+            LivePeerStat {
+                interface_id: "wg0".to_string(),
+                public_key: "pk_rogue".to_string(),
+                endpoint: None,
+                last_handshake: None,
+                bytes_rcvd: 0,
+                bytes_sent: 0,
+                rx_speed_bps: 0,
+                tx_speed_bps: 0,
+                ping_latency_ms: None,
+            },
+        );
+
+        let drift = compute_config_drift_from_stats(&ifaces, &peers, Some(&live));
+        assert!(drift.telemetry_ready);
+        assert!(!drift.in_sync);
+        assert_eq!(drift.interfaces[0].missing_in_kernel.len(), 1);
+        assert_eq!(drift.interfaces[0].missing_in_kernel[0].public_key, "pk2");
+        assert_eq!(drift.interfaces[0].unmanaged_in_kernel.len(), 1);
+        assert_eq!(drift.interfaces[0].unmanaged_in_kernel[0].public_key, "pk_rogue");
+    }
+
+    #[test]
+    fn prometheus_metrics_escapes_labels_and_formats_values() {
+        let ifaces = vec![test_iface("wg0")];
+        let peers = vec![test_peer("p1", "wg0", "My \"Laptop\"\\1", "pk1", true)];
+        let mut live = HashMap::new();
+        live.insert(
+            "pk1".to_string(),
+            LivePeerStat {
+                interface_id: "wg0".to_string(),
+                public_key: "pk1".to_string(),
+                endpoint: None,
+                last_handshake: Some(1000),
+                bytes_rcvd: 1234,
+                bytes_sent: 5678,
+                rx_speed_bps: 100,
+                tx_speed_bps: 200,
+                ping_latency_ms: Some(12),
+            },
+        );
+
+        let text = render_prometheus_metrics_from_data(&ifaces, &peers, &live, 1050);
+        assert!(text.contains("peer=\"My \\\"Laptop\\\"\\\\1\""));
+        assert!(text.contains("wireguard_peer_online{interface=\"wg0\",peer=\"My \\\"Laptop\\\"\\\\1\",public_key=\"pk1\",type=\"client\"} 1"));
+        assert!(text.contains("wireguard_peer_ping_latency_ms{interface=\"wg0\",peer=\"My \\\"Laptop\\\"\\\\1\",public_key=\"pk1\",type=\"client\"} 12"));
+    }
+
+    #[test]
+    fn remote_probe_command_installs_wg_and_guards_empty_key() {
+        let cmd = super::get_remote_probe_command("10.100.90.13/32");
+        assert!(cmd.contains("command -v wg >/dev/null 2>&1"));
+        assert!(cmd.contains("wireguard-tools"));
+        assert!(cmd.contains("[ -s /etc/wireguard/private.key ]"));
+        assert!(cmd.contains("10.100.90.13/32"));
+    }
+
+    #[test]
+    fn build_site_config_normalizes_network_cidr_and_includes_psk() {
+        let mut iface = test_iface("wg0");
+        iface.address_pool = "10.100.90.2/24".to_string();
+        iface.hub_subnets = Some("192.168.1.0/24".to_string());
+        let mut peer = test_peer("s1", "wg0", "Branch", "pk1", true);
+        peer.preshared_key = Some("my_psk_value".to_string());
+
+        let conf = super::build_site_config(&peer, &iface);
+        assert!(conf.contains("AllowedIPs = 10.100.90.0/24, 192.168.1.0/24"));
+        assert!(!conf.contains("10.100.90.2/24"));
+        assert!(conf.contains("PresharedKey = my_psk_value"));
+    }
+
+    #[test]
+    fn extracts_source_ip_from_tcpdump_line() {
+        let line = "12:27:29.843356 enp0s6 In  IP 139.185.47.188.41997 > 192.168.1.101.51840: UDP, length 19";
+        assert_eq!(
+            super::extract_source_ip_from_tcpdump_line(line),
+            Some("139.185.47.188".to_string())
+        );
+        assert_eq!(super::extract_source_ip_from_tcpdump_line("unrelated"), None);
+    }
+
+    #[test]
+    fn builds_mtu_candidates_within_pmtu_ceiling() {
+        let c1 = super::build_mtu_candidates(Some(1408));
+        assert_eq!(c1, vec![1408, 1400, 1380, 1360, 1280]);
+
+        let c2 = super::build_mtu_candidates(None);
+        assert_eq!(c2, vec![1420, 1380, 1360, 1280]);
     }
 }

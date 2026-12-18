@@ -11,8 +11,8 @@ services:
       - NET_ADMIN
       - SYS_MODULE
     volumes:
-      # SQLite database persistence
-      - ./wireguard_ui.db:/app/wireguard_ui.db
+      # SQLite database persistence (directory mount keeps -wal and -shm on host)
+      - ./data:/app/data
       # Server WireGuard configuration directory
       - /etc/wireguard:/etc/wireguard
       # Kernel modules directory
@@ -22,6 +22,8 @@ services:
     environment:
       # Web portal port
       - PORT=8085
+      # SQLite database path inside persistent data volume
+      - DB_PATH=/app/data/wireguard_ui.db
       # Logging level
       - RUST_LOG=wireguard_ui=info
       # Remote SSH Synchronization:

@@ -19,10 +19,12 @@ Designed for modern home labs, Proxmox VE hypervisors, cloud VPS instances, and 
 - **⚡ Zero-Downtime Kernel Sync & Dynamic Host OS Routing**: Dynamically syncs WireGuard configurations (`/etc/wireguard/*.conf`) live using `wg syncconf` and `wg set` without dropping active tunnels or restarting interfaces. Automatically supplements `wg syncconf` with atomic host OS routing table updates (`ip route replace` / `ip route del`), ensuring new site-to-site subnets are immediately routable while filtering out redundant `/32` client entries.
 - **🌐 Site-to-Site Auto-Setup Assistant**: 1-line auto-install scripts pre-detect egress interfaces (`enp0s3`), pre-allocate the next free Hub tunnel IP (`10.100.90.x/32`), and dynamically format `SUBNETS:` output.
 - **📶 Full IPv6 Dual-Stack & MTU Clamping**: Automated IPv4/IPv6 CIDR pool allocation (`fd00:90::/64`), configurable MTU (e.g. `1280` for mobile 4G/5G compatibility), and automated TCP MSS clamping (`iptables -t mangle`).
-- **🔍 Gateway Endpoint & Public Key Manager**: Configure the Hub Gateway Public Key and Public Endpoint directly from the UI with 1-click IP Auto-Detection.
-- **📊 Interactive 24-Hour Bandwidth Graphs**: SQLite-backed periodic 60s sampling rendering smooth SVG gradient curves for Inbound (Rx - Emerald Green) and Outbound (Tx - Vibrant Purple) throughput. Features auto-scaled Y-axis reference grid lines, real-time Peak Rx/Tx telemetry badges, and an interactive crosshair tooltip with edge-aware coordinate clamping displaying exact speeds and elapsed timestamps.
-- **🟢 Live Ping Latency & Telemetry**: Multi-interface telemetry via `wg show all dump` with intelligent RTT caching (`🟢 4 ms`, `🟡 45 ms`, `🔴 Timeout`) measured directly over active tunnels.
-- **🔔 Resilient Webhook & Ntfy Status Alerts**: Instant 24/7 background push notifications via Ntfy, Telegram, Discord, or custom HTTP webhooks with Bearer/Basic token authentication when tunnels go offline or come back online—featuring SQLite-persisted alert state across restarts, offline confirmation debouncing, a post-boot grace window, SSH poll-failure isolation, and automatic delivery retries.
+- **🔍 Gateway Endpoint, WAN IP Badge & Service Control**: Configure the Hub Gateway Public Key and Public Endpoint with 1-click IP Auto-Detection, view the live Hub Public WAN IP (`🌐 WAN`) in the top bar, and trigger `systemctl restart wg-quick@<iface>` directly from Settings.
+- **🎯 Inbound UDP Port Tester & MTU Optimizer**: Built-in `tcpdump` inbound UDP port reachability test (via optional remote Probe SSH host or manual 1-line command) to detect ISP port blocks or missing port-forwards, plus a non-disruptive PMTU (`ping -M do`) + `iperf3 -M` throughput sweep to find and apply the optimal WireGuard MTU.
+- **📊 Interactive 24-Hour Bandwidth Graphs**: SQLite-backed periodic 60s per-interface and aggregate sampling rendering smooth SVG gradient curves for Inbound (Rx - Emerald Green) and Outbound (Tx - Vibrant Purple) throughput. Features auto-scaled Y-axis reference grid lines, real-time Peak Rx/Tx telemetry badges, and an interactive crosshair tooltip with edge-aware coordinate clamping.
+- **🟢 Non-Blocking Parallel Ping, Live SSE & Prometheus**: Real-time Server-Sent Events (`/api/events`) streaming, non-blocking parallel ICMP latency probing for active peers, kernel config drift detection (`/api/diagnostics/drift`), and native Prometheus exposition (`/metrics`, `/api/metrics`).
+- **🔔 Resilient Webhook & Ntfy Status Alerts**: Instant 24/7 background push notifications via Ntfy, Telegram, Discord, or custom HTTP webhooks with Bearer/Basic token authentication when tunnels go offline or come back online—featuring SQLite-persisted alert state across restarts, per-peer notification muting (`🔕`), multi-interface "Apply to All", offline confirmation debouncing, a post-boot grace window, SSH poll-failure isolation, and automatic delivery retries.
+- **🔐 Optional Portal Auth, Secret Redaction & Strict Input Validation**: Optional password/session-cookie/Bearer or reverse-proxy header authentication (`AUTH_PASSWORD`, `AUTH_PROXY_HEADER`), restrictive CORS (`CORS_ALLOWED_ORIGINS`), redaction of private keys, PSKs, and webhook tokens from polling responses, strict CIDR/key/endpoint/IP validation, and SQLite WAL mode with online `VACUUM INTO` backups.
 - **📋 One-Click Copy & Batch Client Export**: Copy raw client `.conf` files directly to clipboard (with HTTP cross-browser fallback) or export all client configurations in one batch.
 - **📱 Native Curve25519 Cryptography & QR Codes**: Native `wireguard-tools` keypair generation (`wg genkey`, `wg pubkey`), optional Pre-Shared Keys (`wg genpsk`), and instant QR code profiles for mobile devices.
 - **🗺️ Visual Network Topology Map**: Interactive SVG graph rendering hub-and-spoke topologies across all connected gateways and client devices.
@@ -38,15 +40,17 @@ Wireguard-UI/
 ├── .github/
 │   └── workflows/ci-release.yml # Multi-arch binary build & GHCR container publisher
 ├── src/                        # Rust backend source code
-│   ├── main.rs                 # Axum REST API routes & startup engine
-│   ├── models.rs               # Interface, Peer, Overview, Bandwidth & Topology structs
-│   ├── store.rs                # SQLite persistence layer, history table & auto-importer
-│   ├── wg_engine.rs            # Curve25519 keys, QR rendering, ping, webhooks & wg syncconf
+│   ├── main.rs                 # Axum REST API, SSE stream, Prometheus & startup engine
+│   ├── auth.rs                 # Optional session/Bearer/proxy auth & CORS configuration
+│   ├── validation.rs           # Strict CIDR, Curve25519 key, interface ID & host validators
+│   ├── models.rs               # Interface, Peer, Drift, Bandwidth & Topology structs
+│   ├── store.rs                # SQLite WAL persistence, migrations, online backup & history
+│   ├── wg_engine.rs            # Curve25519 keys, parallel ping, webhooks, drift & wg syncconf
 │   └── embedded_ui.rs          # Static web asset embedding (rust-embed)
 ├── ui/                         # Single-Page Web App source files
-│   ├── index.html              # Glassmorphism HTML dashboard & bandwidth chart SVG
-│   ├── style.css              # Dark theme CSS stylesheet & metric badges
-│   └── app.js                 # Vanilla JS telemetry controller & clipboard handler
+│   ├── index.html              # Glassmorphism HTML dashboard & modals
+│   ├── style.css               # Dark theme CSS stylesheet & metric badges
+│   └── js/                     # Modular ES6 frontend (state, api, charts, peers, settings, topology, main)
 ├── Dockerfile                  # Multi-stage Rust build -> Alpine runtime
 ├── docker-compose.yml          # Production Docker Compose specification
 └── Cargo.toml                  # Rust project manifest & dependencies
@@ -71,8 +75,8 @@ services:
       - NET_ADMIN
       - SYS_MODULE
     volumes:
-      # SQLite database persistence
-      - ./wireguard_ui.db:/app/wireguard_ui.db
+      # SQLite database persistence (directory mount keeps -wal and -shm on host)
+      - ./data:/app/data
       # Server WireGuard configuration directory
       - /etc/wireguard:/etc/wireguard
       # Kernel modules directory
@@ -82,6 +86,8 @@ services:
     environment:
       # Web portal port
       - PORT=8085
+      # SQLite database path inside persistent data volume
+      - DB_PATH=/app/data/wireguard_ui.db
       # Logging level
       - RUST_LOG=wireguard_ui=info
       # Remote SSH Synchronization:
@@ -198,6 +204,9 @@ To run `wireguard-ui` automatically on system boot:
 | `SSH_USER` | `root` | Remote SSH username |
 | `WEBHOOK_URL` | *None* | Webhook URL for Ntfy, Telegram, Discord, or custom HTTP alerts |
 | `WEBHOOK_TOKEN` | *None* | Bearer Token / Ntfy Auth Token for notification webhooks |
+| `AUTH_PASSWORD` | *None* | Optional portal password (enables cookie/Bearer login & `/metrics` auth) |
+| `AUTH_PROXY_HEADER` | *None* | Optional trusted reverse-proxy header (e.g. `Remote-User` for Authentik) |
+| `CORS_ALLOWED_ORIGINS` | *None* | Comma-separated allowed CORS origins (same-origin only when unset) |
 | `RUST_LOG` | `wireguard_ui=info` | Logging verbosity (`trace`, `debug`, `info`, `warn`, `error`, `off`) |
 | `DB_PATH` | `wireguard_ui.db` | Path to SQLite database file |
 | `WG_CONF_PATH` | `/etc/wireguard/wg0.conf` | Path to server WireGuard configuration file |
@@ -290,6 +299,11 @@ docker run --rm -v $(pwd)/build:/out wg-builder cp /usr/src/wireguard-ui/target/
 | `PUT` | `/api/interfaces/:id` | Update interface settings (port, pool, MTU, MSS clamping, scripts) |
 | `DELETE` | `/api/interfaces/:id` | Delete an interface and its associated peers |
 | `GET` | `/api/interfaces/:id/overview` | Fetch interface-specific telemetry, totals & live speeds |
+| `POST` | `/api/interfaces/:id/sync` | Force live `wg syncconf` + host OS route sync |
+| `POST` | `/api/interfaces/:id/restart` | Run `systemctl restart wg-quick@<id>` on host |
+| `POST` | `/api/interfaces/:id/port-test` | Start inbound UDP port reachability test (auto-SSH or 15s manual listener) |
+| `GET` | `/api/interfaces/:id/port-test/:test_id` | Poll status of a manual inbound UDP port test |
+| `GET` | `/api/interface/public-ip` | Fetch cached Hub Public WAN IP (`?refresh=true` to bypass cache) |
 | `GET` | `/api/interfaces/:id/export` | Download `<interface>.conf` server configuration file |
 | `GET` | `/api/config/export` | Export server configuration (accepts optional `?interface_id=<id>` or `?id=<id>`) |
 | `GET` | `/api/overview` | Global active interface overview, client counts & speeds |
@@ -300,18 +314,27 @@ docker run --rm -v $(pwd)/build:/out wg-builder cp /usr/src/wireguard-ui/target/
 | `GET` | `/api/peers` | List all peers enriched with live traffic telemetry & ping latencies |
 | `POST` | `/api/peers/client` | Create new client (auto IP allocation + keypair) |
 | `POST` | `/api/peers/site` | Establish new Site-to-Site subnet route |
-| `PUT` | `/api/peers/:id` | Update peer configuration / subnet routes |
+| `PUT` | `/api/peers/:id` | Update peer configuration, subnet routes, PSK clear & mute flag |
 | `POST` | `/api/peers/:id/toggle` | Enable / Disable peer & hot-reload kernel live |
-| `DELETE` | `/api/peers/:id` | Remove peer & purge kernel route |
+| `POST` | `/api/peers/:id/mute` | Toggle per-peer online/offline webhook alert muting |
+| `DELETE` | `/api/peers/:id` | Remove peer, alert state & purge kernel route |
 | `GET` | `/api/peers/:id/qr` | Get QR Code SVG data URI & config download |
-| `GET` | `/api/peers/site/probe-command` | Generate dynamic 1-line auto-install script with pre-allocated IP |
+| `POST` | `/api/peers/:id/iperf3` | Run active `iperf3` throughput & diagnostic test against peer |
+| `POST` | `/api/peers/:id/optimize-mtu` | Run PMTU discovery (`ping -M do`) + `iperf3 -M` sweep for best MTU |
+| `GET` | `/api/peers/site/probe-command` | Generate dynamic 1-line auto-install script (`?interface_id=`) |
 
-### 📊 Analytics, Diagnostics & System
+### 📊 Analytics, Diagnostics, Auth & System
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
-| `GET` | `/api/analytics/bandwidth` | Fetch 24-hour historical bandwidth telemetry samples |
-| `GET` | `/api/topology` | Fetch SVG visual network topology nodes & links |
+| `GET` | `/api/analytics/bandwidth` | Fetch 24-hour historical bandwidth telemetry (`?interface_id=`) |
+| `GET` | `/api/topology` | Fetch multi-interface SVG visual network topology nodes & links |
+| `GET` | `/api/events` | Real-time Server-Sent Events (SSE) live telemetry stream |
+| `GET` | `/metrics`, `/api/metrics` | Prometheus 0.0.4 text exposition metrics endpoint |
+| `GET` | `/api/diagnostics/drift` | Compare SQLite peer state vs. live WireGuard kernel state |
+| `GET` | `/api/database/backup` | Download consistent SQLite online snapshot (`VACUUM INTO`) |
 | `POST` | `/api/notifications/test` | Trigger a test alert to the configured Webhook URL |
+| `POST` | `/api/notifications/apply-all` | Apply webhook URL/token across all WireGuard interfaces |
+| `GET` | `/api/auth/status`, `POST /login`, `POST /logout` | Optional portal authentication endpoints |
 | `GET` | `/api/logs` | Fetch system audit log history |
 
 ---

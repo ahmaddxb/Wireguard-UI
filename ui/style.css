@@ -1236,5 +1236,27 @@ h1 {
     padding: 1rem;
 }
 
+.drift-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding: 0.75rem 1.1rem;
+    margin-bottom: 1.25rem;
+    background: linear-gradient(135deg, rgba(245, 158, 11, 0.14), rgba(239, 68, 68, 0.08));
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    border-radius: 10px;
+    color: #fde68a;
+    font-size: 0.88rem;
+}
+
+.btn-muted {
+    background: rgba(245, 158, 11, 0.15) !important;
+    border-color: rgba(245, 158, 11, 0.45) !important;
+    color: #fbbf24 !important;
+}
+
+
 
 

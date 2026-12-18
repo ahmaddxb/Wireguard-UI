@@ -31,6 +31,7 @@ impl std::str::FromStr for PeerType {
 pub struct WgInterface {
     pub id: String,
     pub name: String,
+    #[serde(default, skip_serializing)]
     pub private_key: String,
     pub public_key: String,
     pub listen_port: u16,
@@ -40,8 +41,10 @@ pub struct WgInterface {
     pub post_down: String,
     #[serde(default)]
     pub webhook_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing)]
     pub webhook_token: Option<String>,
+    #[serde(default)]
+    pub has_webhook_token: bool,
     /// Public IP or hostname of this WireGuard hub, used in generated remote peer configs.
     /// e.g., "192.168.1.101" or "vpn.example.com"
     #[serde(default)]
@@ -76,8 +79,14 @@ pub struct WgPeer {
     pub name: String,
     pub peer_type: PeerType,
     pub public_key: String,
+    #[serde(default, skip_serializing)]
     pub private_key: Option<String>, // Saved for clients to download .conf / QR
+    #[serde(default, skip_serializing)]
     pub preshared_key: Option<String>,
+    #[serde(default)]
+    pub has_preshared_key: bool,
+    #[serde(default)]
+    pub notifications_muted: bool,
     pub allowed_ips: String,         // e.g., "10.8.0.2/32, fd00:90::2/128"
     pub endpoint: Option<String>,    // e.g., "branch.company.com:51820"
     pub persistent_keepalive: u16,   // e.g., 25
@@ -135,6 +144,8 @@ pub struct UpdateInterfacePayload {
     pub post_down: String,
     pub webhook_url: Option<String>,
     pub webhook_token: Option<String>,
+    #[serde(default)]
+    pub clear_webhook_token: Option<bool>,
     pub gateway_endpoint: Option<String>,
     pub hub_subnets: Option<String>,
     pub mtu: Option<u32>,
@@ -155,6 +166,8 @@ pub struct CreateClientPayload {
     #[allow(dead_code)]
     pub dns: Option<String>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub notifications_muted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -168,6 +181,8 @@ pub struct CreateSitePayload {
     pub preshared_key: Option<String>,
     pub persistent_keepalive: Option<u16>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub notifications_muted: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -176,9 +191,45 @@ pub struct UpdatePeerPayload {
     pub public_key: String,
     pub allowed_ips: String,
     pub endpoint: Option<String>,
+    #[serde(default)]
     pub preshared_key: Option<Option<String>>,
+    #[serde(default)]
+    pub clear_preshared_key: Option<bool>,
     pub persistent_keepalive: Option<u16>,
     pub notes: Option<String>,
+    #[serde(default)]
+    pub notifications_muted: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ApplyWebhookAllPayload {
+    #[serde(default)]
+    pub webhook_url: Option<String>,
+    #[serde(default)]
+    pub webhook_token: Option<String>,
+    #[serde(default)]
+    pub clear_webhook_token: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriftPeerInfo {
+    pub name: Option<String>,
+    pub public_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InterfaceDriftReport {
+    pub interface_id: String,
+    pub in_sync: bool,
+    pub missing_in_kernel: Vec<DriftPeerInfo>,
+    pub unmanaged_in_kernel: Vec<DriftPeerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DriftReport {
+    pub telemetry_ready: bool,
+    pub in_sync: bool,
+    pub interfaces: Vec<InterfaceDriftReport>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -270,5 +321,64 @@ pub struct IperfTestResult {
     pub rtt_ms: Option<f64>,
     pub raw_summary: Option<String>,
     pub error: Option<String>,
+    pub diagnostics: Option<IperfTestDiagnostics>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PortTestPayload {
+    pub port: Option<u16>,
+    pub target_host: Option<String>,
+    pub probe_ssh_host: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortTestStatus {
+    pub test_id: String,
+    pub interface_id: String,
+    pub port: u16,
+    pub target_host: String,
+    pub mode: String,   // "auto_ssh" | "manual"
+    pub status: String, // "listening" | "reachable" | "blocked" | "error"
+    pub reachable: bool,
+    pub source_ip: Option<String>,
+    pub manual_cmd: String,
+    pub detail: String,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MtuOptimizePayload {
+    pub target_ip: Option<String>,
+    #[serde(default = "default_iperf_port")]
+    pub port: u16,
+    #[serde(default = "default_mtu_sweep_duration")]
+    pub duration: u32,
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+fn default_mtu_sweep_duration() -> u32 { 3 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MtuSweepEntry {
+    pub mtu: u16,
+    pub mss: u16,
+    pub success: bool,
+    pub bits_per_second: f64,
+    pub formatted_speed: String,
+    pub retransmits: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MtuOptimizeResult {
+    pub success: bool,
+    pub interface_id: String,
+    pub target_ip: String,
+    pub pmtu_ceiling: Option<u16>,
+    pub recommended_mtu: u16,
+    pub reason: String,
+    pub results: Vec<MtuSweepEntry>,
+    pub iperf_available: bool,
     pub diagnostics: Option<IperfTestDiagnostics>,
 }

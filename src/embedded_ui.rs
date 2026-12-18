@@ -26,11 +26,11 @@ pub async fn static_handler(uri: Uri) -> Response {
                 .body(Body::from(content.data))
                 .unwrap();
 
-            // Add caching headers for CSS/JS
+            // Ensure embedded UI updates are revalidated on container upgrades
             if path.ends_with(".css") || path.ends_with(".js") || path.ends_with(".svg") {
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=31536000, immutable"),
+                    HeaderValue::from_static("no-cache, must-revalidate"),
                 );
             }
 
