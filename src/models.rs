@@ -102,6 +102,14 @@ pub struct WgPeer {
     pub tx_speed_bps: u64,
     #[serde(default)]
     pub ping_latency_ms: Option<u32>,
+    #[serde(default)]
+    pub last_speedtest_speed: Option<String>,
+    #[serde(default)]
+    pub last_speedtest_reverse: Option<bool>,
+    #[serde(default)]
+    pub last_speedtest_retransmits: Option<u64>,
+    #[serde(default)]
+    pub last_speedtest_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

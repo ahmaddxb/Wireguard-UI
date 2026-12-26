@@ -775,9 +775,20 @@ export function setPresetDns(val) {
     if (el) el.value = val;
 }
 
+export function toggleDriftDetails() {
+    const panel = document.getElementById('drift-details-panel');
+    const btn = document.getElementById('drift-details-toggle');
+    if (!panel) return;
+    const isHidden = panel.style.display === 'none' || !panel.style.display;
+    panel.style.display = isHidden ? 'block' : 'none';
+    if (btn) btn.textContent = isHidden ? '🔼 Hide Details' : '🔍 View Details';
+}
+
 export function renderDriftUi(drift) {
     const banner = document.getElementById('drift-banner');
     const bannerText = document.getElementById('drift-banner-text');
+    const detailsPanel = document.getElementById('drift-details-panel');
+    const detailsBtn = document.getElementById('drift-details-toggle');
     const diagDriftEl = document.getElementById('diag-drift-status');
 
     if (!drift || !drift.telemetry_ready) {
@@ -791,6 +802,11 @@ export function renderDriftUi(drift) {
 
     if (drift.in_sync) {
         if (banner) banner.style.display = 'none';
+        if (detailsPanel) {
+            detailsPanel.style.display = 'none';
+            detailsPanel.innerHTML = '';
+        }
+        if (detailsBtn) detailsBtn.textContent = '🔍 View Details';
         if (diagDriftEl) {
             diagDriftEl.textContent = 'In Sync (100%)';
             diagDriftEl.style.color = 'var(--accent-green)';
@@ -798,18 +814,34 @@ export function renderDriftUi(drift) {
         return;
     }
 
-    const details = (drift.interfaces || [])
-        .filter(i => !i.in_sync)
-        .map(i => {
-            const parts = [];
-            if (i.missing_in_kernel.length) parts.push(`${i.missing_in_kernel.length} missing`);
-            if (i.unmanaged_in_kernel.length) parts.push(`${i.unmanaged_in_kernel.length} unmanaged`);
-            return `${i.interface_id} (${parts.join(', ')})`;
-        });
+    const drifted = (drift.interfaces || []).filter(i => !i.in_sync);
+    const details = drifted.map(i => {
+        const parts = [];
+        if (i.missing_in_kernel.length) parts.push(`${i.missing_in_kernel.length} missing`);
+        if (i.unmanaged_in_kernel.length) parts.push(`${i.unmanaged_in_kernel.length} unmanaged`);
+        return `${i.interface_id} (${parts.join(', ')})`;
+    });
 
     if (banner && bannerText) {
         bannerText.textContent = `Kernel config drift detected on ${details.join(' • ')}.`;
         banner.style.display = 'flex';
+    }
+    if (detailsPanel) {
+        detailsPanel.innerHTML = drifted.map(i => {
+            const items = [];
+            (i.missing_in_kernel || []).forEach(p => {
+                const label = p.name ? `<strong>${escapeHtml(p.name)}</strong>` : '<em>Unnamed Peer</em>';
+                items.push(`<div style="margin: 0.2rem 0;">➕ <span style="color: #fbbf24;">Missing in kernel:</span> ${label} <code style="font-size: 0.8em; opacity: 0.8;">(${escapeHtml(p.public_key)})</code></div>`);
+            });
+            (i.unmanaged_in_kernel || []).forEach(p => {
+                const label = p.name ? `<strong>${escapeHtml(p.name)}</strong>` : '<em>Unknown / Unmanaged</em>';
+                items.push(`<div style="margin: 0.2rem 0;">➖ <span style="color: #f87171;">Extra in kernel:</span> ${label} <code style="font-size: 0.8em; opacity: 0.8;">(${escapeHtml(p.public_key)})</code></div>`);
+            });
+            return `<div style="margin-bottom: 0.45rem;">
+                <div style="font-weight: 600; color: var(--text-primary); margin-bottom: 0.2rem;">Interface <code>${escapeHtml(i.interface_id)}</code></div>
+                ${items.join('')}
+            </div>`;
+        }).join('');
     }
     if (diagDriftEl) {
         diagDriftEl.textContent = `Drift: ${details.join(', ')}`;

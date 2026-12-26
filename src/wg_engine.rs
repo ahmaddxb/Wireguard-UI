@@ -814,6 +814,10 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
                     rx_speed_bps: 0,
                     tx_speed_bps: 0,
                     ping_latency_ms: None,
+                    last_speedtest_speed: None,
+                    last_speedtest_reverse: None,
+                    last_speedtest_retransmits: None,
+                    last_speedtest_at: None,
                 });
             }
 
@@ -890,6 +894,10 @@ pub fn parse_existing_wg_conf(conf_str: &str) -> Option<ParsedWgConf> {
             rx_speed_bps: 0,
             tx_speed_bps: 0,
             ping_latency_ms: None,
+            last_speedtest_speed: None,
+            last_speedtest_reverse: None,
+            last_speedtest_retransmits: None,
+            last_speedtest_at: None,
         });
     }
 
@@ -2771,6 +2779,10 @@ mod tests {
             rx_speed_bps: 0,
             tx_speed_bps: 0,
             ping_latency_ms: None,
+            last_speedtest_speed: None,
+            last_speedtest_reverse: None,
+            last_speedtest_retransmits: None,
+            last_speedtest_at: None,
         }
     }
 

@@ -127,6 +127,10 @@ impl DbStore {
         )?;
 
         let _ = conn.execute("ALTER TABLE peers ADD COLUMN notifications_muted INTEGER DEFAULT 0;", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN last_speedtest_speed TEXT;", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN last_speedtest_reverse INTEGER;", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN last_speedtest_retransmits INTEGER;", []);
+        let _ = conn.execute("ALTER TABLE peers ADD COLUMN last_speedtest_at INTEGER;", []);
         let _ = conn.execute("ALTER TABLE bandwidth_history ADD COLUMN interface_id TEXT DEFAULT 'all';", []);
 
         conn.execute(
@@ -444,7 +448,7 @@ impl DbStore {
     pub fn get_peers(&self) -> Result<Vec<WgPeer>> {
         let conn = lock_or_recover(&self.conn);
         let mut stmt = conn.prepare(
-            "SELECT id, interface_id, name, peer_type, public_key, private_key, preshared_key, allowed_ips, endpoint, persistent_keepalive, enabled, notes, created_at, last_handshake, bytes_rcvd, bytes_sent, COALESCE(notifications_muted, 0) FROM peers ORDER BY created_at DESC;"
+            "SELECT id, interface_id, name, peer_type, public_key, private_key, preshared_key, allowed_ips, endpoint, persistent_keepalive, enabled, notes, created_at, last_handshake, bytes_rcvd, bytes_sent, COALESCE(notifications_muted, 0), last_speedtest_speed, last_speedtest_reverse, last_speedtest_retransmits, last_speedtest_at FROM peers ORDER BY created_at DESC;"
         )?;
 
         let peer_iter = stmt.query_map([], |row| {
@@ -476,6 +480,10 @@ impl DbStore {
                 rx_speed_bps: 0,
                 tx_speed_bps: 0,
                 ping_latency_ms: None,
+                last_speedtest_speed: row.get(17)?,
+                last_speedtest_reverse: row.get::<_, Option<i32>>(18)?.map(|v| v != 0),
+                last_speedtest_retransmits: row.get::<_, Option<i64>>(19)?.map(|v| v.max(0) as u64),
+                last_speedtest_at: row.get(20)?,
             })
         })?;
 
@@ -489,6 +497,28 @@ impl DbStore {
     pub fn get_peer_by_id(&self, id: &str) -> Result<Option<WgPeer>> {
         let peers = self.get_peers()?;
         Ok(peers.into_iter().find(|p| p.id == id))
+    }
+
+    pub fn save_peer_speedtest(
+        &self,
+        peer_id: &str,
+        formatted_speed: &str,
+        reverse: bool,
+        retransmits: Option<u64>,
+        tested_at: i64,
+    ) -> Result<()> {
+        let conn = lock_or_recover(&self.conn);
+        conn.execute(
+            "UPDATE peers SET last_speedtest_speed = ?1, last_speedtest_reverse = ?2, last_speedtest_retransmits = ?3, last_speedtest_at = ?4 WHERE id = ?5;",
+            params![
+                formatted_speed,
+                if reverse { 1 } else { 0 },
+                retransmits.map(|r| r as i64),
+                tested_at,
+                peer_id,
+            ],
+        )?;
+        Ok(())
     }
 
     pub fn save_peer(&self, peer: &WgPeer) -> Result<()> {
@@ -773,6 +803,10 @@ mod tests {
             rx_speed_bps: 0,
             tx_speed_bps: 0,
             ping_latency_ms: None,
+            last_speedtest_speed: None,
+            last_speedtest_reverse: None,
+            last_speedtest_retransmits: None,
+            last_speedtest_at: None,
         }
     }
 

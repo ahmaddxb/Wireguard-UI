@@ -783,6 +783,10 @@ async fn create_client_peer(
         rx_speed_bps: 0,
         tx_speed_bps: 0,
         ping_latency_ms: None,
+        last_speedtest_speed: None,
+        last_speedtest_reverse: None,
+        last_speedtest_retransmits: None,
+        last_speedtest_at: None,
     };
 
     store.save_peer(&peer).map_err(ApiError::internal)?;
@@ -874,6 +878,10 @@ async fn create_site_peer(
         rx_speed_bps: 0,
         tx_speed_bps: 0,
         ping_latency_ms: None,
+        last_speedtest_speed: None,
+        last_speedtest_reverse: None,
+        last_speedtest_retransmits: None,
+        last_speedtest_at: None,
     };
 
     store.save_peer(&peer).map_err(ApiError::internal)?;
@@ -1094,6 +1102,20 @@ async fn run_peer_iperf3(
     )
     .await;
 
+    if result.success {
+        let tested_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let _ = store.save_peer_speedtest(
+            &peer.id,
+            &result.formatted_speed,
+            result.reverse,
+            result.retransmits,
+            tested_at,
+        );
+    }
+
     let _ = store.add_audit_log(
         "IPERF3_TEST",
         &peer.name,
@@ -1132,6 +1154,26 @@ async fn optimize_peer_mtu_handler(
         &peer.interface_id,
     )
     .await;
+
+    if result.iperf_available {
+        if let Some(best) = result
+            .results
+            .iter()
+            .find(|r| r.success && r.mtu == result.recommended_mtu)
+        {
+            let tested_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let _ = store.save_peer_speedtest(
+                &peer.id,
+                &best.formatted_speed,
+                payload.reverse,
+                best.retransmits,
+                tested_at,
+            );
+        }
+    }
 
     let _ = store.add_audit_log(
         "MTU_OPTIMIZE",

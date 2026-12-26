@@ -365,6 +365,7 @@ export function renderClients(peers) {
         const rxSp = formatSpeed(peer.rx_speed_bps);
         const txSp = formatSpeed(peer.tx_speed_bps);
         const lat = formatLatency(peer.ping_latency_ms);
+        const lastStHtml = formatLastSpeedtestHtml(peer);
         const muteIcon = peer.notifications_muted ? '🔕' : '🔔';
         const muteTitle = peer.notifications_muted ? 'Notifications muted (click to unmute)' : 'Mute notifications for this client';
         const muteClass = peer.notifications_muted ? 'btn-muted' : '';
@@ -402,6 +403,7 @@ export function renderClients(peers) {
                         <span>Transfer Speed:</span>
                         <span class="val" style="font-family: var(--font-mono);">${(peer.rx_speed_bps > 0 || peer.tx_speed_bps > 0) ? `<span style="color: var(--accent-green); font-weight:600;">⚡ ↓ ${rxSp} ↑ ${txSp}</span>` : '<span style="color: var(--text-dim);">0 B/s</span>'}</span>
                     </div>
+                    ${lastStHtml ? `<div class="peer-detail-item"><span>Last Speedtest:</span><span class="val" style="font-family: var(--font-mono);">${lastStHtml}</span></div>` : ''}
                     <div class="peer-detail-item">
                         <span>Public Key:</span>
                         <span class="val" title="${escapeHtml(peer.public_key)}">${peer.public_key.substring(0, 12)}...</span>
@@ -493,6 +495,7 @@ export function renderSites(peers) {
         const rxSp = formatSpeed(peer.rx_speed_bps);
         const txSp = formatSpeed(peer.tx_speed_bps);
         const lat = formatLatency(peer.ping_latency_ms);
+        const lastStHtml = formatLastSpeedtestHtml(peer);
         const muteIcon = peer.notifications_muted ? '🔕' : '🔔';
         const muteTitle = peer.notifications_muted ? 'Notifications muted (click to unmute)' : 'Mute notifications for this tunnel';
         const muteClass = peer.notifications_muted ? 'btn-muted' : '';
@@ -537,6 +540,7 @@ export function renderSites(peers) {
                         <span>Live Speed:</span>
                         <span class="val" style="font-family: var(--font-mono);">${(peer.rx_speed_bps > 0 || peer.tx_speed_bps > 0) ? `<span style="color: var(--accent-green); font-weight:600;">⚡ ↓ ${rxSp} ↑ ${txSp}</span>` : '<span style="color: var(--text-dim);">0 B/s</span>'}</span>
                     </div>
+                    ${lastStHtml ? `<div class="peer-detail-item"><span>Last Speedtest:</span><span class="val" style="font-family: var(--font-mono);">${lastStHtml}</span></div>` : ''}
                     <div class="peer-detail-item">
                         <span>Remote Key:</span>
                         <span class="val" title="${escapeHtml(peer.public_key)}">${peer.public_key.substring(0, 14)}...</span>
@@ -749,6 +753,24 @@ export function setIperfDirection(reverse) {
     if (dnBtn) dnBtn.classList.toggle('active', reverse);
 }
 
+function formatRelativeAge(tsSec) {
+    if (!tsSec) return '';
+    const diff = Math.max(0, Math.floor(Date.now() / 1000) - tsSec);
+    if (diff < 60) return 'just now';
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function formatLastSpeedtestHtml(peer) {
+    if (!peer || !peer.last_speedtest_speed) return '';
+    const dir = peer.last_speedtest_reverse ? '↓' : '↑';
+    const dirTitle = peer.last_speedtest_reverse ? 'Download (Peer → Hub)' : 'Upload (Hub → Peer)';
+    const age = formatRelativeAge(peer.last_speedtest_at);
+    const title = `${dirTitle}${age ? ` · ${age}` : ''}`;
+    return `<span style="color: #38bdf8; font-weight: 600;" title="${escapeHtml(title)}">⚡ ${dir} ${escapeHtml(peer.last_speedtest_speed)}</span>${age ? ` <span style="color: var(--text-muted); font-size: 0.85em;">(${escapeHtml(age)})</span>` : ''}`;
+}
+
 export function openIperfModal(peerId, showPeerSelector = false) {
     const peer = state.currentPeers.find(p => p.id === peerId);
     if (!peer) return;
@@ -778,12 +800,22 @@ export function openIperfModal(peerId, showPeerSelector = false) {
     document.getElementById('iperf-peer-id').value = peer.id;
     document.getElementById('iperf-target-ip').value = cleanIp;
 
-    document.getElementById('iperf-status-badge').textContent = 'Ready to Benchmark';
-    document.getElementById('iperf-status-badge').style.background = 'rgba(99, 102, 241, 0.2)';
-    document.getElementById('iperf-status-badge').style.color = 'var(--accent-blue)';
-    document.getElementById('iperf-speed-val').textContent = '---';
+    if (peer.last_speedtest_speed) {
+        const dir = peer.last_speedtest_reverse ? '↓ Peer → Hub' : '↑ Hub → Peer';
+        const age = formatRelativeAge(peer.last_speedtest_at);
+        document.getElementById('iperf-status-badge').textContent = `Last Result (${dir}${age ? ` · ${age}` : ''})`;
+        document.getElementById('iperf-status-badge').style.background = 'rgba(56, 189, 248, 0.16)';
+        document.getElementById('iperf-status-badge').style.color = '#38bdf8';
+        document.getElementById('iperf-speed-val').textContent = peer.last_speedtest_speed;
+        document.getElementById('iperf-retrans-val').textContent = peer.last_speedtest_retransmits != null ? `${peer.last_speedtest_retransmits} pkts` : '--';
+    } else {
+        document.getElementById('iperf-status-badge').textContent = 'Ready to Benchmark';
+        document.getElementById('iperf-status-badge').style.background = 'rgba(99, 102, 241, 0.2)';
+        document.getElementById('iperf-status-badge').style.color = 'var(--accent-blue)';
+        document.getElementById('iperf-speed-val').textContent = '---';
+        document.getElementById('iperf-retrans-val').textContent = '--';
+    }
     document.getElementById('iperf-transferred-val').textContent = '--';
-    document.getElementById('iperf-retrans-val').textContent = '--';
     document.getElementById('iperf-duration-val').textContent = '--';
     document.getElementById('iperf-progress-container').style.display = 'none';
     document.getElementById('iperf-progress-bar').style.width = '0%';
@@ -911,6 +943,8 @@ export async function startMtuOptimize() {
 
         if (!data.iperf_available && data.diagnostics) {
             renderIperfDiagnostics(data.diagnostics);
+        } else if (data.iperf_available) {
+            await loadDashboardData();
         }
     } catch (err) {
         console.error(err);
@@ -1132,6 +1166,7 @@ export async function startIperfTest() {
                 document.getElementById('iperf-retrans-val').textContent = data.retransmits != null ? `${data.retransmits} pkts` : '0';
                 document.getElementById('iperf-duration-val').textContent = `${data.duration_seconds.toFixed(2)}s`;
                 showToast(`Throughput result: ${data.formatted_speed}`, 'success');
+                await loadDashboardData();
             } else {
                 badge.textContent = '❌ Test Failed';
                 badge.style.background = 'rgba(239, 68, 68, 0.2)';
