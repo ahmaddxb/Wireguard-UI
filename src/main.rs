@@ -399,14 +399,8 @@ async fn create_interface_handler(
         address_pool_v6,
         dns,
         dns_v6,
-        post_up: format!(
-            "iptables -A FORWARD -i {0} -j ACCEPT; iptables -A FORWARD -o {0} -j ACCEPT; iptables -t nat -A POSTROUTING -o vmbr0 -j MASQUERADE; iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o {0} -j TCPMSS --clamp-mss-to-pmtu",
-            id
-        ),
-        post_down: format!(
-            "iptables -D FORWARD -i {0} -j ACCEPT; iptables -D FORWARD -o {0} -j ACCEPT; iptables -t nat -D POSTROUTING -o vmbr0 -j MASQUERADE; iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o {0} -j TCPMSS --clamp-mss-to-pmtu",
-            id
-        ),
+        post_up: wg_engine::default_post_up(&id, "vmbr0", &wg_engine::interface_fwmark(&id), true),
+        post_down: wg_engine::default_post_down(&id, "vmbr0", &wg_engine::interface_fwmark(&id), true),
         webhook_url: None,
         webhook_token: None,
         has_webhook_token: false,

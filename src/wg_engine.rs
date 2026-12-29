@@ -362,6 +362,53 @@ fn normalize_network_cidr(cidr: &str) -> String {
     trimmed.to_string()
 }
 
+/// Derive a deterministic per-interface fwmark (e.g. wg0 -> 0x90, wg1 -> 0x91)
+/// so NAT masquerading only matches traffic originating from that WireGuard interface.
+pub fn interface_fwmark(interface_id: &str) -> String {
+    if let Some(num_str) = interface_id.strip_prefix("wg") {
+        if let Ok(idx) = num_str.parse::<u32>() {
+            return format!("0x{:x}", 0x90 + (idx & 0xff));
+        }
+    }
+    let mut hash: u32 = 0;
+    for b in interface_id.bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as u32);
+    }
+    format!("0x{:x}", 0xa0 + (hash % 0x5f))
+}
+
+pub fn default_post_up(wg_iface: &str, out_iface: &str, mark: &str, include_mss: bool) -> String {
+    let mut parts = vec![
+        format!("iptables -A FORWARD -i {} -j ACCEPT", wg_iface),
+        format!("iptables -A FORWARD -o {} -j ACCEPT", wg_iface),
+        format!("iptables -t mangle -A PREROUTING -i {} -j MARK --set-mark {}", wg_iface, mark),
+        format!("iptables -t nat -A POSTROUTING -m mark --mark {} -o {} -j MASQUERADE", mark, out_iface),
+    ];
+    if include_mss {
+        parts.push(format!(
+            "iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o {} -j TCPMSS --clamp-mss-to-pmtu",
+            wg_iface
+        ));
+    }
+    parts.join("; ")
+}
+
+pub fn default_post_down(wg_iface: &str, out_iface: &str, mark: &str, include_mss: bool) -> String {
+    let mut parts = vec![
+        format!("iptables -D FORWARD -i {} -j ACCEPT", wg_iface),
+        format!("iptables -D FORWARD -o {} -j ACCEPT", wg_iface),
+        format!("iptables -t mangle -D PREROUTING -i {} -j MARK --set-mark {}", wg_iface, mark),
+        format!("iptables -t nat -D POSTROUTING -m mark --mark {} -o {} -j MASQUERADE", mark, out_iface),
+    ];
+    if include_mss {
+        parts.push(format!(
+            "iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o {} -j TCPMSS --clamp-mss-to-pmtu",
+            wg_iface
+        ));
+    }
+    parts.join("; ")
+}
+
 pub fn build_site_config(
     peer: &crate::models::WgPeer,
     iface: &crate::models::WgInterface,
@@ -419,8 +466,15 @@ pub fn build_site_config(
         }
     }
 
-    conf.push_str("PostUp = iptables -A FORWARD -i wg0 -j ACCEPT; iptables -t nat -A POSTROUTING -o WGUI_IFACE -j MASQUERADE\n");
-    conf.push_str("PostDown = iptables -D FORWARD -i wg0 -j ACCEPT; iptables -t nat -D POSTROUTING -o WGUI_IFACE -j MASQUERADE\n\n");
+    let remote_mark = interface_fwmark("wg0");
+    conf.push_str(&format!(
+        "PostUp = {}\n",
+        default_post_up("wg0", "WGUI_IFACE", &remote_mark, false)
+    ));
+    conf.push_str(&format!(
+        "PostDown = {}\n\n",
+        default_post_down("wg0", "WGUI_IFACE", &remote_mark, false)
+    ));
     conf.push_str("# Central WireGuard Hub Gateway Node\n");
     conf.push_str("[Peer]\n");
     conf.push_str(&format!("PublicKey = {}\n", iface.public_key));
@@ -2969,5 +3023,24 @@ mod tests {
 
         let c2 = super::build_mtu_candidates(None);
         assert_eq!(c2, vec![1420, 1380, 1360, 1280]);
+    }
+
+    #[test]
+    fn generates_distinct_fwmark_and_scoped_nat_rules() {
+        assert_eq!(super::interface_fwmark("wg0"), "0x90");
+        assert_eq!(super::interface_fwmark("wg1"), "0x91");
+        assert_ne!(
+            super::interface_fwmark("wg_prod"),
+            super::interface_fwmark("wg0")
+        );
+
+        let up = super::default_post_up("wg1", "vmbr0", "0x91", true);
+        assert!(up.contains("iptables -t mangle -A PREROUTING -i wg1 -j MARK --set-mark 0x91"));
+        assert!(up.contains("iptables -t nat -A POSTROUTING -m mark --mark 0x91 -o vmbr0 -j MASQUERADE"));
+        assert!(!up.contains("POSTROUTING -o vmbr0 -j MASQUERADE"));
+
+        let down = super::default_post_down("wg1", "vmbr0", "0x91", true);
+        assert!(down.contains("iptables -t mangle -D PREROUTING -i wg1 -j MARK --set-mark 0x91"));
+        assert!(down.contains("iptables -t nat -D POSTROUTING -m mark --mark 0x91 -o vmbr0 -j MASQUERADE"));
     }
 }

@@ -582,19 +582,33 @@ export function calculatePoolInspection() {
     if (progEl) progEl.style.width = `${Math.max(2, percent)}%`;
 }
 
+function interfaceFwmark(interfaceId) {
+    const m = /^wg(\d+)$/.exec(interfaceId || '');
+    if (m) {
+        return `0x${(0x90 + (parseInt(m[1], 10) & 0xff)).toString(16)}`;
+    }
+    let hash = 0;
+    for (const ch of (interfaceId || 'wg0')) {
+        hash = ((hash * 31) + ch.charCodeAt(0)) >>> 0;
+    }
+    return `0x${(0xa0 + (hash % 0x5f)).toString(16)}`;
+}
+
 export function insertFirewallSnippet(type) {
     const postUpEl = document.getElementById('setting-postup');
     const postDownEl = document.getElementById('setting-postdown');
     if (!postUpEl || !postDownEl) return;
 
+    const ifaceId = state.currentInterfaceId || 'wg0';
     let upRule = '';
     let downRule = '';
 
     if (type === 'nat') {
         const egress = prompt('Enter egress physical network interface for NAT Masquerade (e.g. eth0, vmbr0):', 'vmbr0');
         if (!egress) return;
-        upRule = `iptables -t nat -A POSTROUTING -o ${egress} -j MASQUERADE`;
-        downRule = `iptables -t nat -D POSTROUTING -o ${egress} -j MASQUERADE`;
+        const mark = interfaceFwmark(ifaceId);
+        upRule = `iptables -t mangle -A PREROUTING -i ${ifaceId} -j MARK --set-mark ${mark}; iptables -t nat -A POSTROUTING -m mark --mark ${mark} -o ${egress} -j MASQUERADE`;
+        downRule = `iptables -t mangle -D PREROUTING -i ${ifaceId} -j MARK --set-mark ${mark}; iptables -t nat -D POSTROUTING -m mark --mark ${mark} -o ${egress} -j MASQUERADE`;
     } else if (type === 'forward') {
         upRule = 'iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT';
         downRule = 'iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT';
